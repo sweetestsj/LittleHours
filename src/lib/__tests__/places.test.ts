@@ -1,0 +1,195 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDatabase, type DatabaseHandle } from "@/db";
+import {
+  computeAreaKey,
+  formatDistanceLabel,
+  getNearbyPlaces,
+  haversineDistanceMeters,
+} from "@/lib/places";
+
+const openHandles: DatabaseHandle[] = [];
+
+function createTestDb(): DatabaseHandle {
+  const handle = createDatabase(":memory:");
+  openHandles.push(handle);
+  return handle;
+}
+
+afterEach(() => {
+  while (openHandles.length > 0) {
+    openHandles.pop()?.sqlite.close();
+  }
+  vi.restoreAllMocks();
+});
+
+describe("places geo helpers", () => {
+  it("computes rounded area key to 2 decimal places", () => {
+    expect(computeAreaKey(37.7749, -122.4194)).toBe("37.77,-122.42");
+    expect(computeAreaKey(40.7128, -74.006)).toBe("40.71,-74.01");
+  });
+
+  it("computes Haversine distance accurately", () => {
+    expect(haversineDistanceMeters(37.7749, -122.4194, 37.7749, -122.4194)).toBe(0);
+    // ~1.5 km north in San Francisco
+    const meters = haversineDistanceMeters(37.7749, -122.4194, 37.7884, -122.4194);
+    expect(meters).toBeGreaterThan(1450);
+    expect(meters).toBeLessThan(1550);
+  });
+
+  it("formats walking and driving distance labels", () => {
+    expect(formatDistanceLabel(480)).toBe("0.3 mi · 6 min walk");
+    expect(formatDistanceLabel(3862)).toBe("2.4 mi · 8 min drive");
+  });
+});
+
+describe("getNearbyPlaces in mock mode", () => {
+  it("generates curated mock outings across all 4 buckets and caches them in SQLite", async () => {
+    const { db } = createTestDb();
+    const now = 1_700_000_000_000;
+
+    const first = await getNearbyPlaces(db, 37.7749, -122.4194, {
+      apiKey: "",
+      now,
+    });
+
+    expect(first.length).toBeGreaterThanOrEqual(5);
+    expect(first.every((p) => p.source === "mock")).toBe(true);
+    expect(first.every((p) => typeof p.id === "number" && p.id > 0)).toBe(true);
+    expect(first.every((p) => p.googlePlaceId.startsWith("mock:"))).toBe(true);
+
+    const buckets = new Set(first.map((p) => p.suggestedBucket));
+    expect(buckets.has("quick")).toBe(true);
+    expect(buckets.has("one_hour")).toBe(true);
+    expect(buckets.has("two_hours")).toBe(true);
+    expect(buckets.has("half_full_day")).toBe(true);
+
+    // Sorted by distance ascending
+    for (let i = 1; i < first.length; i += 1) {
+      expect(first[i]!.distanceMeters).toBeGreaterThanOrEqual(
+        first[i - 1]!.distanceMeters
+      );
+    }
+
+    // Second call within TTL reads from SQLite cache and recalculates distance
+    const second = await getNearbyPlaces(db, 37.773, -122.418, {
+      apiKey: "",
+      now: now + 60_000,
+    });
+
+    expect(second.length).toBe(first.length);
+    expect(second.every((p) => p.source === "cache")).toBe(true);
+    expect(second.map((p) => p.googlePlaceId).sort()).toEqual(
+      first.map((p) => p.googlePlaceId).sort()
+    );
+  });
+});
+
+describe("getNearbyPlaces with Google Places API (New)", () => {
+  it("queries Google Places with X-Goog-Api-Key, caches results, and serves cache on 2nd call", async () => {
+    const { db } = createTestDb();
+    const now = 1_700_000_000_000;
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        includedTypes?: string[];
+      };
+      const primaryType = body.includedTypes?.[0] ?? "park";
+
+      if (primaryType === "playground") {
+        return new Response(
+          JSON.stringify({
+            places: [
+              {
+                id: "ChIJ_playground_1",
+                displayName: { text: "Dolores Park Playground" },
+                formattedAddress: "19th & Dolores St, San Francisco, CA",
+                location: { latitude: 37.777, longitude: -122.421 },
+                rating: 4.8,
+                userRatingCount: 410,
+                currentOpeningHours: { openNow: true },
+                types: ["playground", "park"],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (primaryType === "library") {
+        return new Response(
+          JSON.stringify({
+            places: [
+              {
+                id: "ChIJ_library_1",
+                displayName: { text: "SF Public Library — Main Children's Center" },
+                formattedAddress: "100 Larkin St, San Francisco, CA",
+                location: { latitude: 37.779, longitude: -122.4158 },
+                rating: 4.7,
+                userRatingCount: 620,
+                currentOpeningHours: { openNow: true },
+                types: ["library"],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      return new Response(JSON.stringify({ places: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const first = await getNearbyPlaces(db, 37.7749, -122.4194, {
+      apiKey: "test-google-key",
+      fetchImpl: fetchMock,
+      now,
+    });
+
+    expect(first).toHaveLength(2);
+    expect(first.every((p) => p.source === "google_places")).toBe(true);
+    expect(first.every((p) => typeof p.id === "number" && p.id > 0)).toBe(true);
+    expect(first.map((p) => p.name)).toContain("Dolores Park Playground");
+    expect(first.map((p) => p.name)).toContain(
+      "SF Public Library — Main Children's Center"
+    );
+
+    // Verify headers sent to Google Places API (New)
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toBe("https://places.googleapis.com/v1/places:searchNearby");
+    expect(init?.method).toBe("POST");
+    const headers = init?.headers as Record<string, string>;
+    expect(headers["X-Goog-Api-Key"]).toBe("test-google-key");
+    expect(headers["X-Goog-FieldMask"]).toContain("places.displayName");
+
+    // Second call hits SQLite cache without calling fetch again
+    const second = await getNearbyPlaces(db, 37.7749, -122.4194, {
+      apiKey: "test-google-key",
+      fetchImpl: fetchMock,
+      now: now + 30_000,
+    });
+
+    expect(second).toHaveLength(2);
+    expect(second.every((p) => p.source === "cache")).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it("falls back gracefully to mock outings on HTTP 500", async () => {
+    const { db } = createTestDb();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response("Internal Server Error", { status: 500 }));
+
+    const places = await getNearbyPlaces(db, 37.7749, -122.4194, {
+      apiKey: "test-google-key",
+      fetchImpl: fetchMock,
+      now: 1_700_000_000_000,
+    });
+
+    expect(places.length).toBeGreaterThanOrEqual(5);
+    expect(places.every((p) => p.source === "mock")).toBe(true);
+    expect(places.every((p) => p.googlePlaceId.startsWith("mock:"))).toBe(true);
+  });
+});
