@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+@theme inline {
+  /* Warm Scandinavian-nursery surfaces */
+  --color-linen: #FBF7F0;
+  --color-sand: #F3ECE0;
+  --color-card: #FFFFFF;
+  --color-warm-border: #E8DFD1;
+
+  /* Brand & semantic accents */
+  --color-terracotta: #C8623B;
+  --color-terracotta-deep: #B0522E;
+  --color-sage: #5D7A52;
+  --color-amber: #D99B38;
+  --color-amber-deep: #A6711E;
+  --color-ink: #2A211B;
+  --color-muted: #6E6259;
+
+  /* 5-point Red -> Green feedback scale */
+  --color-rate-1: #D64545;
+  --color-rate-2: #E67E3A;
+  --color-rate-3: #E0B23A;
+  --color-rate-4: #7CB35C;
+  --color-rate-5: #3E8E5A;
+
+  /* Typography */
+  --font-sans: var(--font-plus-jakarta-sans), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-display: var(--font-fraunces), ui-serif, Georgia, serif;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-linen);
+    color: var(--color-ink);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: var(--color-linen);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    text-rendering: optimizeLegibility;
+  }
+}
+
+/* iOS standalone PWA safe-area utilities */
+@utility safe-top {
+  padding-top: env(safe-area-inset-top);
+}
+
+@utility safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+@utility safe-x {
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+}
