@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS launchd LaunchAgent template for running LittleHours natively on a Mac mini
+  without Docker.
+
+  Setup:
+    1. Replace YOUR_USERNAME with your macOS short username (`whoami`).
+    2. Verify your Node 22 binary path (`which node`, typically /opt/homebrew/bin/node
+       on Apple Silicon or /usr/local/bin/node on Intel).
+    3. Build the standalone bundle and copy static assets (see docs/DEPLOYMENT.md).
+    4. Copy this file to ~/Library/LaunchAgents/com.littlehours.app.plist
+    5. Load with: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.littlehours.app.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.littlehours.app</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/YOUR_USERNAME/LittleHours/.next/standalone/server.js</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/YOUR_USERNAME/LittleHours</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NODE_ENV</key>
+    <string>production</string>
+    <!-- Bind strictly to localhost so Tailscale Serve proxies privately -->
+    <key>HOSTNAME</key>
+    <string>127.0.0.1</string>
+    <key>PORT</key>
+    <string>3000</string>
+    <key>DATABASE_PATH</key>
+    <string>/Users/YOUR_USERNAME/LittleHours/data/littlehours.db</string>
+
+    <!-- Optional: Default location fallback when browser GPS is unavailable -->
+    <key>DEFAULT_LAT</key>
+    <string>37.7749</string>
+    <key>DEFAULT_LNG</key>
+    <string>-122.4194</string>
+    <key>DEFAULT_CITY</key>
+    <string>San Francisco</string>
+
+    <!-- Optional: Uncomment to enable live Google Places outings and/or LLM ranking -->
+    <!--
+    <key>GOOGLE_PLACES_API_KEY</key>
+    <string>your-google-places-api-key</string>
+    <key>LLM_PROVIDER</key>
+    <string>gemini</string>
+    <key>LLM_API_KEY</key>
+    <string>your-llm-api-key</string>
+    <key>LLM_MODEL</key>
+    <string></string>
+    -->
+  </dict>
+
+  <!-- Start automatically at login and restart automatically if the process exits -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/littlehours.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Logs/littlehours.err.log</string>
+</dict>
+</plist>

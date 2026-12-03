@@ -1,0 +1,29 @@
+# Dependencies & build output
+node_modules
+.next
+coverage
+tsconfig.tsbuildinfo
+
+# Version control
+.git
+.gitignore
+
+# Local SQLite databases (mounted at runtime via volume)
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/*.db*
+
+# Environment files (keep .env.example for reference)
+.env
+.env.*
+!.env.example
+
+# OS & logs
+.DS_Store
+*.log
+npm-debug.log*
+
+# Editor directories
+.vscode
+.idea
