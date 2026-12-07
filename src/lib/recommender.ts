@@ -289,6 +289,155 @@ function safeParseStringArray(jsonStr: string | null | undefined): string[] {
 /**
  * Only permits valid http:// or https:// URLs; rejects javascript:, data:, or malformed strings.
  */
+export interface GroundingSource {
+  title: string;
+  uri: string;
+}
+
+const URL_MATCH_STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "park",
+  "parks",
+  "city",
+  "home",
+  "www",
+  "com",
+  "org",
+  "net",
+  "gov",
+  "edu",
+  "http",
+  "https",
+  "html",
+  "php",
+  "index",
+  "page",
+  "info",
+  "official",
+  "visit",
+  "kids",
+  "toddler",
+  "toddlers",
+  "local",
+  "near",
+  "nearby",
+  "center",
+  "public",
+  "county",
+  "state",
+  "walk",
+  "play",
+  "fun",
+  "day",
+  "time",
+  "out",
+  "outing",
+  "trip",
+  "area",
+]);
+
+function normalizeHostname(urlStr: string): string | null {
+  try {
+    return new URL(urlStr).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
+function extractMeaningfulKeywords(text: string): string[] {
+  return Array.from(
+    new Set(
+      text
+        .toLowerCase()
+        .replace(/[^a-z0-9\uac00-\ud7a3\s]/g, " ")
+        .split(/\s+/)
+        .filter((tok) => tok.length >= 3 && !URL_MATCH_STOPWORDS.has(tok))
+    )
+  );
+}
+
+/**
+ * Resolves a verified website URL without trusting unverified LLM-hallucinated URLs:
+ * 1) If knownPlaceWebsiteUrl (from verified places_cache) is valid -> return it.
+ * 2) If groundingSources is non-empty -> permit candidateWebsiteUrl only if its URL/hostname
+ *    matches a groundingSource; otherwise pick the best keyword-matched groundingSource URI.
+ * 3) If groundingSources is empty (not grounded) -> never trust candidateWebsiteUrl; return null.
+ */
+export function matchVerifiedWebsiteUrl(input: {
+  title: string;
+  candidateWebsiteUrl?: string | null;
+  knownPlaceWebsiteUrl?: string | null;
+  groundingSources: GroundingSource[];
+}): string | null {
+  const safeKnown = sanitizeExternalUrl(input.knownPlaceWebsiteUrl);
+  if (safeKnown) {
+    return safeKnown;
+  }
+
+  const validSources = input.groundingSources
+    .map((s) => ({
+      title: s.title.trim(),
+      uri: sanitizeExternalUrl(s.uri) ?? "",
+    }))
+    .filter((s) => Boolean(s.uri));
+
+  if (validSources.length === 0) {
+    return null;
+  }
+
+  const safeCandidate = sanitizeExternalUrl(input.candidateWebsiteUrl);
+  if (safeCandidate) {
+    const candidateHost = normalizeHostname(safeCandidate);
+    const matchesSource = validSources.some((source) => {
+      if (source.uri === safeCandidate) return true;
+      const sourceHost = normalizeHostname(source.uri);
+      if (candidateHost && sourceHost && candidateHost === sourceHost) {
+        return true;
+      }
+      if (
+        candidateHost &&
+        candidateHost.includes(".") &&
+        source.title.toLowerCase().includes(candidateHost)
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    if (matchesSource) {
+      return safeCandidate;
+    }
+  }
+
+  const titleKeywords = extractMeaningfulKeywords(input.title);
+  if (titleKeywords.length === 0) {
+    return null;
+  }
+
+  let bestUri: string | null = null;
+  let bestScore = 0;
+
+  for (const source of validSources) {
+    const haystack = `${source.title} ${source.uri}`.toLowerCase();
+    let score = 0;
+    for (const kw of titleKeywords) {
+      if (haystack.includes(kw)) {
+        score += 1;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestUri = source.uri;
+    }
+  }
+
+  return bestScore > 0 ? bestUri : null;
+}
+
 export function sanitizeExternalUrl(
   url: string | null | undefined
 ): string | null {
@@ -841,6 +990,40 @@ function tailorWhyItFitsForRefinement(
   };
 }
 
+function isOutingsImpractical(
+  constraints: RefinementConstraints,
+  weather: WeatherSnapshot
+): boolean {
+  const isRainyOrUnfriendly =
+    !weather.outdoorFriendly || weather.condition === "rainy";
+  return constraints.indoorOnly || (isRainyOrUnfriendly && constraints.noCar);
+}
+
+function getItemPriorityTier(item: RecommendationItem): number {
+  if (item.sourceType === "place") {
+    const hasWebsite = item.links?.some((l) => l.kind === "website") ?? false;
+    return hasWebsite ? 0 : 1;
+  }
+  return 2;
+}
+
+function prioritizeBucketItems(
+  items: RecommendationItem[],
+  constraints: RefinementConstraints,
+  weather: WeatherSnapshot
+): RecommendationItem[] {
+  if (isOutingsImpractical(constraints, weather)) {
+    return items;
+  }
+  return items
+    .map((item, idx) => ({ item, idx, tier: getItemPriorityTier(item) }))
+    .sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.item);
+}
+
 function selectBalancedBucketItems(
   candidates: CandidateMeta[],
   constraints: RefinementConstraints,
@@ -852,33 +1035,56 @@ function selectBalancedBucketItems(
   });
 
   if (sorted.length <= MAX_ITEMS_PER_BUCKET) {
-    return sorted.map((c) => c.item);
+    return prioritizeBucketItems(
+      sorted.map((c) => c.item),
+      constraints,
+      weather
+    );
   }
 
-  const chosen = sorted.slice(0, MAX_ITEMS_PER_BUCKET);
+  const outingsImpractical = isOutingsImpractical(constraints, weather);
+  const isRainyOrUnfriendly =
+    !weather.outdoorFriendly || weather.condition === "rainy";
 
-  const hasPlace = chosen.some((c) => c.item.sourceType === "place");
-  const hasGeneric = chosen.some((c) => c.item.sourceType === "generic");
+  const chosen: CandidateMeta[] = [];
+  const chosenIds = new Set<string>();
 
-  // Try to include at least one viable nearby place if feasible
-  if (!hasPlace && !constraints.indoorOnly) {
-    const isRainyOrUnfriendly =
-      !weather.outdoorFriendly || weather.condition === "rainy";
-    const bestPlace = sorted.find(
-      (c) =>
-        c.item.sourceType === "place" &&
-        c.item.isOpenNow !== false &&
-        c.item.score >= 45 &&
-        (!isRainyOrUnfriendly || c.item.setting !== "outdoor") &&
-        (!constraints.noCar ||
-          (c.distanceMeters != null && c.distanceMeters <= WALKING_MAX_METERS))
-    );
-    if (bestPlace) {
-      chosen[chosen.length - 1] = bestPlace;
+  // When outings are practical, include up to 2 viable real places (preferring those with websites)
+  if (!outingsImpractical) {
+    const viablePlaces = sorted
+      .filter(
+        (c) =>
+          c.item.sourceType === "place" &&
+          c.item.isOpenNow !== false &&
+          c.item.score >= 45 &&
+          (!isRainyOrUnfriendly || c.item.setting !== "outdoor") &&
+          (!constraints.noCar ||
+            (c.distanceMeters != null &&
+              c.distanceMeters <= WALKING_MAX_METERS))
+      )
+      .sort((a, b) => {
+        const tierDiff =
+          getItemPriorityTier(a.item) - getItemPriorityTier(b.item);
+        if (tierDiff !== 0) return tierDiff;
+        if (b.item.score !== a.item.score) return b.item.score - a.item.score;
+        return a.item.title.localeCompare(b.item.title);
+      });
+
+    for (const place of viablePlaces.slice(0, 2)) {
+      chosen.push(place);
+      chosenIds.add(place.item.id);
     }
   }
 
+  for (const candidate of sorted) {
+    if (chosen.length >= MAX_ITEMS_PER_BUCKET) break;
+    if (chosenIds.has(candidate.item.id)) continue;
+    chosen.push(candidate);
+    chosenIds.add(candidate.item.id);
+  }
+
   // Always keep at least one at-home / generic option if available
+  const hasGeneric = chosen.some((c) => c.item.sourceType === "generic");
   if (!hasGeneric) {
     const bestGeneric = sorted.find((c) => c.item.sourceType === "generic");
     if (bestGeneric) {
@@ -886,9 +1092,11 @@ function selectBalancedBucketItems(
     }
   }
 
-  return chosen
+  const scoreOrdered = chosen
     .sort((a, b) => b.item.score - a.item.score)
     .map((c) => c.item);
+
+  return prioritizeBucketItems(scoreOrdered, constraints, weather);
 }
 
 const llmBucketEntrySchema = z.object({
@@ -918,18 +1126,27 @@ const llmResponseSchema = z.object({
 
 function stripJsonCodeFences(raw: string): string {
   const trimmed = raw.trim();
-  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  const fenceMatch = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(trimmed);
   return fenceMatch ? fenceMatch[1].trim() : trimmed;
 }
 
 /**
- * Parses LLM JSON output, recovering complete bucket item objects if the
- * response was truncated mid-string near the end of the output token budget.
+ * Parses LLM JSON output (even if wrapped in prose or markdown fences),
+ * recovering complete bucket item objects if the response was truncated
+ * mid-string near the end of the output token budget.
  */
 export function parseLlmBucketsJson(rawText: string): unknown {
   const cleaned = stripJsonCodeFences(rawText);
+  let jsonCandidate = cleaned;
+  if (!jsonCandidate.startsWith("{")) {
+    const firstBrace = jsonCandidate.indexOf("{");
+    const lastBrace = jsonCandidate.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      jsonCandidate = jsonCandidate.slice(firstBrace, lastBrace + 1);
+    }
+  }
   try {
-    return JSON.parse(cleaned);
+    return JSON.parse(jsonCandidate);
   } catch (originalError) {
     const recovered: Record<TimeBucket, unknown[]> = {
       quick: [],
@@ -1082,7 +1299,7 @@ function buildLlmPrompt(
 
   const mixInstruction = outingsImpractical
     ? `Mix requirement: Because indoor-only or rainy + no-car constraints apply, prioritize 3 creative, concrete at-home ideas ("sourceType":"custom") per bucket and only include an indoor local outing if genuinely practical.`
-    : `Mix requirement: In EACH of the 4 buckets (quick, one_hour, two_hours, half_full_day), return 3 punchy items with at least 1 inventive at-home idea ("sourceType":"custom") AND at least 1 real local outing ("sourceType":"place") tailored to ${locationLabel}. Keep each description concise (1–2 short sentences, under 180 chars) and each whyItFits under 120 chars.`;
+    : `Mix requirement (PRIORITIZE REAL POIs FIRST): In "one_hour", "two_hours", and "half_full_day", return 2 real grounded POIs ("sourceType":"place") with official websites FIRST + 1 inventive at-home idea ("sourceType":"custom"). In "quick", return 1–2 real nearby POIs ("sourceType":"place") FIRST + 1–2 quick at-home ideas ("sourceType":"custom"). Keep each description concise (1–2 short sentences, under 180 chars) and each whyItFits under 120 chars.`;
 
   const languageInstructions = isKorean
     ? [
@@ -1110,15 +1327,17 @@ function buildLlmPrompt(
     input.refreshNonce && input.refreshNonce > 0
       ? `Refresh requested (nonce=${input.refreshNonce}): invent genuinely fresh, unexpected ideas different from previous lists.`
       : ``,
-    `Creative quality rules:`,
+    `Creative quality & grounding rules:`,
+    `- Use Google Search to find REAL, currently operating toddler-friendly POIs & local events in ${locationLabel} (parks, playgrounds, public library storytimes, children's museums, zoos, farms, splash pads, indoor play spaces) with their real official websites.`,
+    `- NEVER invent or guess a venue name, address, or website URL. Every "place" must be a real place found via Google Search or listed in "Real nearby places grounding" below.`,
     `- Be specific, vivid, and non-generic. Never suggest vague clichés like "play with toys" or "go to a park".`,
     `- Each "description" must be a concrete, actionable 2-sentence parent guide: exact setup steps, playful twist, what to bring, or what to do there.`,
     `- Each "whyItFits" must be a tailored 1-sentence reason referencing ${input.childName}'s age (${input.childAgeMonths} months), today's weather, mood, or ${locationLabel}.`,
-    `- You may EITHER invent brand-new at-home ideas ("sourceType":"custom") and real local outings ("sourceType":"place") in ${locationLabel}, OR adapt/reference a strong candidate from the grounding list below by keeping its "id".`,
+    `- You may EITHER suggest real grounded local outings ("sourceType":"place") found via Google Search and brand-new at-home ideas ("sourceType":"custom"), OR adapt/reference a strong candidate from the grounding list below by keeping its "id".`,
     mixInstruction,
     `- For EVERY local outing/event/park/library/museum ("sourceType":"place"):`,
     `  1) ALWAYS provide the exact official venue name + full street address in "address" and "mapsQuery" (e.g. "Cozby Library and Community Commons, 177 N Heartz Rd, Coppell, TX 75019") so Google Maps opens the exact POI page.`,
-    `  2) Provide the real official "websiteUrl" (city parks & rec, public library events/storytime page, museum/zoo official website) whenever known so parents have a direct prominent button to the event/venue website (use null only if unsure).`,
+    `  2) Provide the real official "websiteUrl" (city parks & rec, public library events/storytime page, museum/zoo official website) whenever found via Google Search or listed in Real nearby places (use null if unsure — never guess a URL).`,
     ...languageInstructions,
     `Return STRICT JSON only (no markdown) with shape:`,
     `{"buckets":{"quick":[...],"one_hour":[...],"two_hours":[...],"half_full_day":[...]}}`,
@@ -1230,7 +1449,12 @@ async function callLlmProvider(
   config: LlmConfig,
   prompt: string,
   fetchImpl: typeof fetch
-): Promise<{ text: string; actualModel: string }> {
+): Promise<{
+  text: string;
+  actualModel: string;
+  groundingSources: GroundingSource[];
+  isGrounded: boolean;
+}> {
   const apiKey = config.apiKey?.trim().replace(/^["']|["']$/g, "");
   if (!apiKey) {
     throw new Error("Missing LLM API key");
@@ -1280,7 +1504,12 @@ async function callLlmProvider(
       };
       const content = data.choices?.[0]?.message?.content;
       if (!content) throw new Error("Empty OpenAI response");
-      return { text: content, actualModel: model };
+      return {
+        text: content,
+        actualModel: model,
+        groundingSources: [],
+        isGrounded: false,
+      };
     }
 
     if (provider === "anthropic") {
@@ -1318,19 +1547,52 @@ async function callLlmProvider(
       };
       const textBlock = data.content?.find((c) => c.type === "text")?.text;
       if (!textBlock) throw new Error("Empty Anthropic response");
-      return { text: textBlock, actualModel: model };
+      return {
+        text: textBlock,
+        actualModel: model,
+        groundingSources: [],
+        isGrounded: false,
+      };
     }
 
-    // gemini
+    // gemini (with live Google Search Grounding + automatic fallback if 400/404)
     const baseUrl = (
       config.baseUrl?.trim() || "https://generativelanguage.googleapis.com/v1beta"
     ).replace(/\/$/, "");
     const requestedModel =
       config.model?.trim() || getCachedGeminiModel() || DEFAULT_GEMINI_MODEL;
 
-    const tryGeminiModel = async (
-      candidateModel: string
-    ): Promise<{ ok: true; text: string } | { ok: false; status: number; detail: string }> => {
+    type GeminiAttemptResult =
+      | {
+          ok: true;
+          text: string;
+          groundingSources: GroundingSource[];
+          isGrounded: boolean;
+        }
+      | { ok: false; status: number; detail: string };
+
+    const invokeGemini = async (
+      candidateModel: string,
+      useGrounding: boolean
+    ): Promise<GeminiAttemptResult> => {
+      const requestBody = useGrounding
+        ? {
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            tools: [{ google_search: {} }],
+            generationConfig: {
+              temperature: 0.7,
+              maxOutputTokens: 8192,
+            },
+          }
+        : {
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.7,
+              maxOutputTokens: 8192,
+              responseMimeType: "application/json",
+            },
+          };
+
       const response = await fetchImpl(
         `${baseUrl}/models/${encodeURIComponent(candidateModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
@@ -1339,14 +1601,7 @@ async function callLlmProvider(
             "Content-Type": "application/json",
             "x-goog-api-key": apiKey,
           },
-          body: JSON.stringify({
-            contents: [{ role: "user", parts: [{ text: prompt }] }],
-            generationConfig: {
-              temperature: 0.75,
-              maxOutputTokens: 8192,
-              responseMimeType: "application/json",
-            },
-          }),
+          body: JSON.stringify(requestBody),
           signal: controller.signal,
         }
       );
@@ -1360,19 +1615,68 @@ async function callLlmProvider(
       const data = (await response.json()) as {
         candidates?: Array<{
           content?: { parts?: Array<{ text?: string }> };
+          groundingMetadata?: {
+            groundingChunks?: Array<{
+              web?: { title?: string; uri?: string };
+            }>;
+          };
         }>;
       };
-      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      const parts = data.candidates?.[0]?.content?.parts ?? [];
+      const text = parts
+        .map((p) => (typeof p.text === "string" ? p.text : ""))
+        .join("")
+        .trim();
       if (!text) {
         return { ok: false, status: 502, detail: "Empty Gemini response" };
       }
-      return { ok: true, text };
+
+      const rawChunks =
+        data.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+      const groundingSources: GroundingSource[] = useGrounding
+        ? rawChunks
+            .map((c) => ({
+              title: typeof c.web?.title === "string" ? c.web.title.trim() : "",
+              uri: sanitizeExternalUrl(c.web?.uri) ?? "",
+            }))
+            .filter((s) => Boolean(s.uri))
+        : [];
+      const isGrounded = useGrounding && groundingSources.length > 0;
+
+      if (groundingSources.length > 0) {
+        console.info(
+          `[LittleHours LLM] Grounded via Google Search (${groundingSources.length} sources)`
+        );
+      }
+
+      return { ok: true, text, groundingSources, isGrounded };
+    };
+
+    const tryGeminiModel = async (
+      candidateModel: string
+    ): Promise<GeminiAttemptResult> => {
+      const groundedAttempt = await invokeGemini(candidateModel, true);
+      if (groundedAttempt.ok) {
+        return groundedAttempt;
+      }
+      if (groundedAttempt.status === 400) {
+        console.warn(
+          `[LittleHours LLM] Gemini model "${candidateModel}" returned 400 with Google Search grounding; retrying without tools`
+        );
+        return invokeGemini(candidateModel, false);
+      }
+      return groundedAttempt;
     };
 
     const firstAttempt = await tryGeminiModel(requestedModel);
     if (firstAttempt.ok) {
       setCachedGeminiModel(requestedModel);
-      return { text: firstAttempt.text, actualModel: requestedModel };
+      return {
+        text: firstAttempt.text,
+        actualModel: requestedModel,
+        groundingSources: firstAttempt.groundingSources,
+        isGrounded: firstAttempt.isGrounded,
+      };
     }
 
     if (firstAttempt.status === 404) {
@@ -1406,7 +1710,12 @@ async function callLlmProvider(
             `[LittleHours LLM] Auto-discovered working Gemini model: ${fallbackModel}`
           );
           setCachedGeminiModel(fallbackModel);
-          return { text: retry.text, actualModel: fallbackModel };
+          return {
+            text: retry.text,
+            actualModel: fallbackModel,
+            groundingSources: retry.groundingSources,
+            isGrounded: retry.isGrounded,
+          };
         }
         if (retry.status !== 404) {
           throw new Error(
@@ -1653,7 +1962,12 @@ export async function rankRecommendations(
 
   try {
     const prompt = buildLlmPrompt(input, poolByBucket, constraints, locale);
-    const { text: rawText, actualModel } = await callLlmProvider(
+    const {
+      text: rawText,
+      actualModel,
+      groundingSources,
+      isGrounded,
+    } = await callLlmProvider(
       resolvedLlm.provider,
       {
         provider: resolvedLlm.provider,
@@ -1723,7 +2037,12 @@ export async function rankRecommendations(
           const existingWebsiteUrl = matchedCandidate.links?.find(
             (l) => l.kind === "website"
           )?.url;
-          const safeEntryWebsite = sanitizeExternalUrl(entry.websiteUrl);
+          const verifiedWebsiteUrl = matchVerifiedWebsiteUrl({
+            title: mergedTitle,
+            candidateWebsiteUrl: entry.websiteUrl,
+            knownPlaceWebsiteUrl: existingWebsiteUrl ?? null,
+            groundingSources,
+          });
 
           if (
             matchedCandidate.sourceType === "place" ||
@@ -1735,16 +2054,16 @@ export async function rankRecommendations(
               address: mergedAddress,
               mapsUrl: existingMapsUrl ?? null,
               mapsQuery: entry.mapsQuery ?? null,
-              websiteUrl: safeEntryWebsite ?? existingWebsiteUrl ?? null,
+              websiteUrl: verifiedWebsiteUrl,
               locationLabel: input.locationLabel,
               locale,
             });
-          } else if (safeEntryWebsite) {
+          } else if (verifiedWebsiteUrl) {
             mergedLinks = [
               {
                 kind: "website",
                 label: locale === "ko" ? "웹사이트 보기" : "Visit Website",
-                url: safeEntryWebsite,
+                url: verifiedWebsiteUrl,
               },
               ...(matchedCandidate.links ?? []).filter(
                 (l) => l.kind !== "website"
@@ -1787,6 +2106,16 @@ export async function rankRecommendations(
           continue;
         }
 
+        const isInventedPlace =
+          entry.sourceType === "place" ||
+          Boolean(entry.mapsQuery?.trim()) ||
+          Boolean(entry.address?.trim());
+
+        // Strict anti-hallucination guardrail: never allow invented places unless grounded via Google Search
+        if (isInventedPlace && !isGrounded) {
+          continue;
+        }
+
         const titleKey = genTitle.toLowerCase();
         if (seenTitles.has(titleKey)) {
           continue;
@@ -1801,25 +2130,30 @@ export async function rankRecommendations(
 
         const resolvedSourceType =
           entry.sourceType ??
-          (entry.mapsQuery || entry.address ? "place" : "custom");
+          (entry.mapsQuery?.trim() || entry.address?.trim() ? "place" : "custom");
 
-        const safeWebsiteUrl = sanitizeExternalUrl(entry.websiteUrl);
+        const verifiedWebsiteUrl = matchVerifiedWebsiteUrl({
+          title: genTitle,
+          candidateWebsiteUrl: entry.websiteUrl,
+          knownPlaceWebsiteUrl: null,
+          groundingSources,
+        });
         let genLinks: RecommendationLink[] | undefined;
-        if (resolvedSourceType === "place" || Boolean(entry.mapsQuery)) {
+        if (resolvedSourceType === "place" || Boolean(entry.mapsQuery?.trim())) {
           genLinks = buildPlaceLinks({
             name: genTitle,
             address: entry.address ?? null,
             mapsQuery: entry.mapsQuery ?? null,
-            websiteUrl: safeWebsiteUrl,
+            websiteUrl: verifiedWebsiteUrl,
             locationLabel: input.locationLabel,
             locale,
           });
-        } else if (safeWebsiteUrl) {
+        } else if (verifiedWebsiteUrl) {
           genLinks = [
             {
               kind: "website",
               label: locale === "ko" ? "웹사이트 보기" : "Visit Website",
-              url: safeWebsiteUrl,
+              url: verifiedWebsiteUrl,
             },
           ];
         }
@@ -1875,7 +2209,11 @@ export async function rankRecommendations(
         selected.push(fallbackItem);
       }
 
-      mergedBuckets[bucket] = selected;
+      mergedBuckets[bucket] = prioritizeBucketItems(
+        selected,
+        constraints,
+        input.weather
+      );
     }
 
     console.info(

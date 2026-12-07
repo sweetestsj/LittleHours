@@ -16,6 +16,7 @@ import {
 import {
   buildPlaceLinks,
   clearGeminiModelCache,
+  matchVerifiedWebsiteUrl,
   parseLlmBucketsJson,
   parseRefinementConstraints,
   rankRecommendations,
@@ -305,10 +306,12 @@ describe("rankRecommendations (deterministic mode)", () => {
       expect(result.buckets.quick[0].tags).toContain("water");
       expect(result.buckets.quick[0].title).toContain("Water");
 
-      // one_hour top 2 should include a water-related activity (Sudsy Toy Truck Car Wash)
-      expect(
-        result.buckets.one_hour.slice(0, 2).some((item) => item.tags.includes("water"))
-      ).toBe(true);
+      // one_hour prioritizes walkable places first, and its top at-home activity is water-related (Sudsy Toy Truck Car Wash)
+      const oneHourAtHome = result.buckets.one_hour.filter(
+        (item) => item.sourceType !== "place"
+      );
+      expect(oneHourAtHome.length).toBeGreaterThan(0);
+      expect(oneHourAtHome[0]!.tags).toContain("water");
     } finally {
       sqlite.close();
     }
@@ -886,6 +889,16 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
                     },
                   ],
                 },
+                groundingMetadata: {
+                  groundingChunks: [
+                    {
+                      web: {
+                        title: "Palo Alto Junior Museum & Zoo",
+                        uri: "https://www.cityofpaloalto.org/jmz",
+                      },
+                    },
+                  ],
+                },
               },
             ],
           }),
@@ -916,10 +929,17 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
       const [, init] = mockedFetch.mock.calls[0]!;
       const bodyObj = JSON.parse(String(init?.body ?? "{}")) as {
         contents?: Array<{ parts?: Array<{ text?: string }> }>;
-        generationConfig?: { temperature?: number; maxOutputTokens?: number };
+        tools?: Array<{ google_search?: Record<string, never> }>;
+        generationConfig?: {
+          temperature?: number;
+          maxOutputTokens?: number;
+          responseMimeType?: string;
+        };
       };
-      expect(bodyObj.generationConfig?.temperature).toBe(0.75);
+      expect(bodyObj.tools).toEqual([{ google_search: {} }]);
+      expect(bodyObj.generationConfig?.temperature).toBe(0.7);
       expect(bodyObj.generationConfig?.maxOutputTokens).toBe(8192);
+      expect(bodyObj.generationConfig?.responseMimeType).toBeUndefined();
 
       const promptText = bodyObj.contents?.[0]?.parts?.[0]?.text ?? "";
       expect(promptText).toContain("Avoid repeating these recently shown ideas:");
@@ -1010,7 +1030,7 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
                           buckets: {
                             quick: [
                               {
-                                sourceType: "custom",
+                                sourceType: "place",
                                 title: "Las Colinas Canal Duck Walk",
                                 description:
                                   "Stroll along the shaded Mandalay Canal path spotting ducks and water taxis.",
@@ -1026,6 +1046,16 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
                             ],
                           },
                         }),
+                      },
+                    ],
+                  },
+                  groundingMetadata: {
+                    groundingChunks: [
+                      {
+                        web: {
+                          title: "Mandalay Canal Walk at Las Colinas",
+                          uri: "https://www.irvingtexas.com/listing/mandalay-canal-walk-at-las-colinas/123/",
+                        },
                       },
                     ],
                   },
@@ -1058,6 +1088,11 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
       expect(result.provider).toBe("gemini:gemini-flash-latest");
       expect(result.providerNote).toBeNull();
       expect(result.buckets.quick[0]?.title).toBe("Las Colinas Canal Duck Walk");
+      expect(result.buckets.quick[0]?.links?.[0]).toEqual({
+        kind: "website",
+        label: "Visit Website",
+        url: "https://www.irvingtexas.com/listing/mandalay-canal-walk-at-las-colinas/123/",
+      });
       expect(mockedFetch).toHaveBeenCalledTimes(3);
     } finally {
       clearGeminiModelCache();
@@ -1083,5 +1118,415 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
     expect(recovered.buckets.quick[0]?.title).toBe("Colander Pipe-Cleaner Threading");
     expect(recovered.buckets.one_hour).toHaveLength(1);
     expect(recovered.buckets.one_hour[0]?.title).toBe("Cozby Library Storytime");
+  });
+
+  it("parses grounded Gemini responses wrapped in prose and markdown fences cleanly", () => {
+    const proseFenced = `Here are your ideas for Coppell today:\n\`\`\`json\n${JSON.stringify({
+      buckets: {
+        one_hour: [
+          {
+            sourceType: "place",
+            title: "Cozby Library and Community Commons",
+            description: "Explore the toddler board-book corner and wooden train table.",
+            whyItFits: "Calm indoor storytime spot.",
+          },
+        ],
+      },
+    })}\n\`\`\`\nEnjoy your outing!`;
+
+    const parsedFenced = parseLlmBucketsJson(proseFenced) as {
+      buckets: Record<string, Array<{ title: string }>>;
+    };
+    expect(parsedFenced.buckets.one_hour).toHaveLength(1);
+    expect(parsedFenced.buckets.one_hour[0]?.title).toBe(
+      "Cozby Library and Community Commons"
+    );
+
+    const proseBare = `Sure! Here is the JSON payload:\n{"buckets":{"quick":[{"sourceType":"custom","title":"Kitchen Whisk Pom-Pom Pull","description":"Stuff pom-poms into a whisk for Leo to pull out.","whyItFits":"Quick fine-motor win."}]}}\nLet me know if you want more!`;
+    const parsedBare = parseLlmBucketsJson(proseBare) as {
+      buckets: Record<string, Array<{ title: string }>>;
+    };
+    expect(parsedBare.buckets.quick).toHaveLength(1);
+    expect(parsedBare.buckets.quick[0]?.title).toBe("Kitchen Whisk Pom-Pom Pull");
+  });
+
+  it("prioritizes grounded POIs with verified websites FIRST ahead of non-website POIs and at-home DIY activities", async () => {
+    const { db, sqlite } = createDatabase(":memory:");
+    try {
+      seedDatabase(db);
+      const allActivities = db.select().from(activities).all();
+
+      const mockedFetch = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: `Here are your ideas:\n\`\`\`json\n${JSON.stringify({
+                        buckets: {
+                          one_hour: [
+                            {
+                              sourceType: "custom",
+                              title: "Cardboard Box Car Ramp",
+                              description: "Prop a flattened Amazon box against the couch as a gentle car ramp.",
+                              whyItFits: "Quick indoor fun at home.",
+                            },
+                            {
+                              sourceType: "place",
+                              title: "Neighborhood Pocket Green",
+                              description: "Walk to the grassy pocket green to spot squirrels and roll a ball.",
+                              whyItFits: "Fresh air close by.",
+                              mapsQuery: "Neighborhood Pocket Green, Coppell, TX",
+                              websiteUrl: null,
+                            },
+                            {
+                              sourceType: "place",
+                              title: "Cozby Library Toddler Storytime",
+                              description: "Drop in for morning rhymes and play at the children's wing wooden train table.",
+                              whyItFits: "Real local library outing with official schedule.",
+                              address: "177 N Heartz Rd, Coppell, TX 75019",
+                              mapsQuery: "Cozby Library and Community Commons, 177 N Heartz Rd, Coppell, TX 75019",
+                              websiteUrl: "https://www.coppelltx.gov/177/Library",
+                            },
+                          ],
+                        },
+                      })}\n\`\`\``,
+                    },
+                  ],
+                },
+                groundingMetadata: {
+                  groundingChunks: [
+                    {
+                      web: {
+                        title: "Cozby Library and Community Commons | Coppell, TX",
+                        uri: "https://www.coppelltx.gov/177/Library",
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+      const result = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        locationLabel: "Coppell, TX",
+        weather: makeWeather(),
+        timeOfDay: "morning",
+        activities: allActivities,
+        places: [],
+        learning: makeEmptyLearning(),
+        llmConfig: {
+          provider: "gemini",
+          apiKey: "test-gemini-key",
+          model: "gemini-3.5-flash-lite",
+        },
+        fetchImpl: mockedFetch,
+      });
+
+      // Tier 0 (POI with verified website) -> Tier 1 (POI without website) -> Tier 2 (at-home custom)
+      expect(result.buckets.one_hour[0]?.title).toBe(
+        "Cozby Library Toddler Storytime"
+      );
+      expect(result.buckets.one_hour[0]?.links?.[0]).toEqual({
+        kind: "website",
+        label: "Visit Website",
+        url: "https://www.coppelltx.gov/177/Library",
+      });
+      expect(result.buckets.one_hour[1]?.title).toBe(
+        "Neighborhood Pocket Green"
+      );
+      expect(result.buckets.one_hour[2]?.title).toBe(
+        "Cardboard Box Car Ramp"
+      );
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("rejects hallucinated place items when LLM response is NOT grounded (OpenAI & Gemini 400 non-grounded fallback)", async () => {
+    const { db, sqlite } = createDatabase(":memory:");
+    try {
+      seedDatabase(db);
+      const allActivities = db.select().from(activities).all();
+
+      // 1) OpenAI (isGrounded = false) tries to invent a fake place
+      const openAiFetch = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    buckets: {
+                      one_hour: [
+                        {
+                          sourceType: "place",
+                          title: "Hallucinated Unicorn Splash Kingdom",
+                          description: "A completely made-up water park.",
+                          whyItFits: "Made up by ungrounded LLM.",
+                          address: "999 Fake Blvd, Nowhere, TX",
+                          mapsQuery: "Hallucinated Unicorn Splash Kingdom",
+                          websiteUrl: "https://fake-unicorn-park.example.com",
+                        },
+                        {
+                          sourceType: "custom",
+                          title: "Tupperware Drum Band",
+                          description: "Flip bowls upside down and tap rhythms with wooden spoons.",
+                          whyItFits: "Easy musical play at home.",
+                          websiteUrl: "https://fake-custom-link.example.com",
+                        },
+                      ],
+                    },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+      const openAiResult = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        locationLabel: "Coppell, TX",
+        weather: makeWeather(),
+        timeOfDay: "morning",
+        activities: allActivities,
+        places: makeSamplePlaces(),
+        learning: makeEmptyLearning(),
+        llmConfig: {
+          provider: "openai",
+          apiKey: "test-openai-key",
+        },
+        fetchImpl: openAiFetch,
+      });
+
+      const openAiOneHourTitles = openAiResult.buckets.one_hour.map((i) => i.title);
+      expect(openAiOneHourTitles).not.toContain("Hallucinated Unicorn Splash Kingdom");
+      const drumBand = openAiResult.buckets.one_hour.find(
+        (i) => i.title === "Tupperware Drum Band"
+      );
+      expect(drumBand).toBeDefined();
+      expect(drumBand?.links).toBeUndefined();
+
+      // 2) Gemini returns 400 on google_search -> retries without tools (isGrounded = false) -> invented place rejected!
+      let callCount = 0;
+      const gemini400Fetch = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+        callCount += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          tools?: unknown[];
+          generationConfig?: { responseMimeType?: string };
+        };
+        if (callCount === 1) {
+          expect(body.tools).toEqual([{ google_search: {} }]);
+          return new Response(
+            JSON.stringify({ error: { message: "Tool google_search not supported" } }),
+            { status: 400 }
+          );
+        }
+        expect(body.tools).toBeUndefined();
+        expect(body.generationConfig?.responseMimeType).toBe("application/json");
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        buckets: {
+                          two_hours: [
+                            {
+                              sourceType: "place",
+                              title: "Invented Nonexistent Aquarium",
+                              description: "Made-up venue without search grounding.",
+                              whyItFits: "Should be dropped.",
+                              mapsQuery: "Invented Nonexistent Aquarium",
+                              websiteUrl: "https://fake-aquarium.example.com",
+                            },
+                            {
+                              sourceType: "custom",
+                              title: "Blanket Fort Picnic",
+                              description: "Drape a sheet over two chairs and share apple slices inside.",
+                              whyItFits: "Cozy indoor retreat.",
+                            },
+                          ],
+                        },
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      });
+
+      const geminiResult = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        locationLabel: "Coppell, TX",
+        weather: makeWeather(),
+        timeOfDay: "morning",
+        activities: allActivities,
+        places: makeSamplePlaces(),
+        learning: makeEmptyLearning(),
+        llmConfig: {
+          provider: "gemini",
+          apiKey: "test-gemini-key",
+          model: "gemini-3.5-flash-lite",
+        },
+        fetchImpl: gemini400Fetch,
+      });
+
+      expect(gemini400Fetch).toHaveBeenCalledTimes(2);
+      const twoHourTitles = geminiResult.buckets.two_hours.map((i) => i.title);
+      expect(twoHourTitles).not.toContain("Invented Nonexistent Aquarium");
+      expect(twoHourTitles).toContain("Blanket Fort Picnic");
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("replaces or strips hallucinated websiteUrls that do not match groundingChunks", async () => {
+    // Unit verification of matchVerifiedWebsiteUrl
+    expect(
+      matchVerifiedWebsiteUrl({
+        title: "Cozby Library",
+        candidateWebsiteUrl: "https://totally-made-up-domain.example.com/library",
+        knownPlaceWebsiteUrl: null,
+        groundingSources: [
+          {
+            title: "Cozby Library and Community Commons",
+            uri: "https://www.coppelltx.gov/177/Library",
+          },
+        ],
+      })
+    ).toBe("https://www.coppelltx.gov/177/Library");
+
+    expect(
+      matchVerifiedWebsiteUrl({
+        title: "Unmatched Mystery Playground",
+        candidateWebsiteUrl: "https://hallucinated-playground.example.com",
+        knownPlaceWebsiteUrl: null,
+        groundingSources: [
+          {
+            title: "Cozby Library and Community Commons",
+            uri: "https://www.coppelltx.gov/177/Library",
+          },
+        ],
+      })
+    ).toBeNull();
+
+    expect(
+      matchVerifiedWebsiteUrl({
+        title: "Neighborhood Branch Library",
+        candidateWebsiteUrl: "https://hallucinated.example.com",
+        knownPlaceWebsiteUrl: "https://sfpl.org",
+        groundingSources: [],
+      })
+    ).toBe("https://sfpl.org/");
+
+    // End-to-end verification in rankRecommendations
+    const { db, sqlite } = createDatabase(":memory:");
+    try {
+      seedDatabase(db);
+      const allActivities = db.select().from(activities).all();
+
+      const mockedFetch = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        buckets: {
+                          one_hour: [
+                            {
+                              sourceType: "place",
+                              title: "Cozby Library Storytime",
+                              description: "Morning board books and wooden trains.",
+                              whyItFits: "Great for 22m.",
+                              address: "177 N Heartz Rd, Coppell, TX 75019",
+                              websiteUrl: "https://hallucinated-cozby-url.example.com",
+                            },
+                            {
+                              sourceType: "place",
+                              title: "Wagon Wheel Greenbelt",
+                              description: "Shaded stroller loop along the creek.",
+                              whyItFits: "Easy walk.",
+                              mapsQuery: "Wagon Wheel Park, Coppell, TX",
+                              websiteUrl: "https://hallucinated-wagon-url.example.com",
+                            },
+                          ],
+                        },
+                      }),
+                    },
+                  ],
+                },
+                groundingMetadata: {
+                  groundingChunks: [
+                    {
+                      web: {
+                        title: "Cozby Library and Community Commons",
+                        uri: "https://www.coppelltx.gov/177/Library",
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+      const result = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        locationLabel: "Coppell, TX",
+        weather: makeWeather(),
+        timeOfDay: "morning",
+        activities: allActivities,
+        places: [],
+        learning: makeEmptyLearning(),
+        llmConfig: {
+          provider: "gemini",
+          apiKey: "test-gemini-key",
+          model: "gemini-3.5-flash-lite",
+        },
+        fetchImpl: mockedFetch,
+      });
+
+      const cozby = result.buckets.one_hour.find(
+        (i) => i.title === "Cozby Library Storytime"
+      );
+      expect(cozby?.links?.[0]).toEqual({
+        kind: "website",
+        label: "Visit Website",
+        url: "https://www.coppelltx.gov/177/Library",
+      });
+
+      const wagon = result.buckets.one_hour.find(
+        (i) => i.title === "Wagon Wheel Greenbelt"
+      );
+      expect(wagon?.links?.map((l) => l.kind)).toEqual(["search", "maps"]);
+      expect(
+        wagon?.links?.some((l) => l.url.includes("hallucinated-wagon-url"))
+      ).toBe(false);
+    } finally {
+      sqlite.close();
+    }
   });
 });
