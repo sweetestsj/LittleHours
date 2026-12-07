@@ -189,14 +189,23 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
       const targetChildId = opts?.childIdOverride ?? childRef.current?.id;
 
       let excludeIds: string[] | undefined;
+      let excludeTitles: string[] | undefined;
       let refreshNonce: number | undefined;
       if (isShuffle) {
         refreshNonceRef.current += 1;
         refreshNonce = refreshNonceRef.current;
         const currentBuckets = dataRef.current?.buckets;
         if (currentBuckets) {
-          excludeIds = TIME_BUCKETS.flatMap((b) =>
-            (currentBuckets[b] ?? []).map((item) => item.id)
+          const displayedItems = TIME_BUCKETS.flatMap(
+            (b) => currentBuckets[b] ?? []
+          );
+          excludeIds = displayedItems.map((item) => item.id);
+          excludeTitles = Array.from(
+            new Set(
+              displayedItems
+                .map((item) => item.title.trim())
+                .filter((title) => title.length > 0)
+            )
           );
         }
       }
@@ -227,6 +236,9 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
         }
         if (excludeIds && excludeIds.length > 0) {
           payload.excludeIds = excludeIds;
+        }
+        if (excludeTitles && excludeTitles.length > 0) {
+          payload.excludeTitles = excludeTitles;
         }
         if (refreshNonce !== undefined) {
           payload.refreshNonce = refreshNonce;

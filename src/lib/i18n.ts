@@ -42,6 +42,7 @@ export interface Dictionary {
   card: {
     nearbyOuting: string;
     atHome: string;
+    aiIdea: string;
     zeroPrep: string;
     prepMin: (min: number) => string;
     energyCalm: string;
@@ -51,6 +52,9 @@ export interface Dictionary {
     closed: string;
     hoursUnknown: string;
     whyItFits: (ageMonths: number) => string;
+    linkMaps: string;
+    linkWebsite: string;
+    linkSearch: string;
     detailsToggle: string;
     detailsOutingToggle: string;
     rateCta: string;
@@ -171,6 +175,7 @@ const EN: Dictionary = {
   card: {
     nearbyOuting: "Nearby Outing",
     atHome: "At Home",
+    aiIdea: "Fresh Idea",
     zeroPrep: "Zero prep",
     prepMin: (m) => `${m}m prep`,
     energyCalm: "Calm",
@@ -180,6 +185,9 @@ const EN: Dictionary = {
     closed: "Closed",
     hoursUnknown: "Check hours",
     whyItFits: (m) => `Why it fits ${m}m`,
+    linkMaps: "Maps",
+    linkWebsite: "Website",
+    linkSearch: "Hours & Info",
     detailsToggle: "What you'll need",
     detailsOutingToggle: "Details & address",
     rateCta: "We did this · Rate it",
@@ -310,6 +318,7 @@ const KO: Dictionary = {
   card: {
     nearbyOuting: "주변 나들이",
     atHome: "집콕 놀이",
+    aiIdea: "AI 맞춤 놀이",
     zeroPrep: "준비 0분",
     prepMin: (m) => `준비 ${m}분`,
     energyCalm: "차분함",
@@ -319,6 +328,9 @@ const KO: Dictionary = {
     closed: "영업 종료",
     hoursUnknown: "운영시간 확인",
     whyItFits: (m) => `${m}개월 아이에게 좋은 이유`,
+    linkMaps: "지도",
+    linkWebsite: "웹사이트",
+    linkSearch: "정보 검색",
     detailsToggle: "준비물 보기",
     detailsOutingToggle: "주소 및 상세",
     rateCta: "이거 했어요 · 평가하기",

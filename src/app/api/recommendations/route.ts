@@ -30,6 +30,7 @@ const recommendationInputSchema = z.object({
   refinementPrompt: z.string().trim().max(500).optional().nullable(),
   locale: z.enum(["en", "ko"]).optional().default("en"),
   excludeIds: z.array(z.string().min(1).max(200)).max(60).optional(),
+  excludeTitles: z.array(z.string().trim().min(1).max(200)).max(60).optional(),
   refreshNonce: z.number().int().min(0).optional(),
   forceRefresh: z.boolean().optional(),
 });
@@ -134,6 +135,7 @@ async function handleRecommendations(
     locale,
     locationLabel,
     excludeIds: parsedInput.excludeIds,
+    excludeTitles: parsedInput.excludeTitles,
     refreshNonce: parsedInput.refreshNonce,
   });
 

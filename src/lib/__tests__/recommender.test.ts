@@ -14,8 +14,10 @@ import {
   type LearningSignals,
 } from "@/lib/learning";
 import {
+  buildPlaceLinks,
   parseRefinementConstraints,
   rankRecommendations,
+  sanitizeExternalUrl,
 } from "@/lib/recommender";
 import type { LocalPlace, WeatherSnapshot } from "@/lib/types";
 
@@ -709,6 +711,242 @@ describe("rankRecommendations (Gemini auto-detection + Korean localization)", ()
       else process.env.LLM_API_KEY = prevLlmApiKey;
       if (prevLlmModel === undefined) delete process.env.LLM_MODEL;
       else process.env.LLM_MODEL = prevLlmModel;
+      sqlite.close();
+    }
+  });
+});
+
+describe("URL sanitization & clickable place links", () => {
+  it("permits http/https URLs and rejects javascript:, data:, and malformed strings", () => {
+    expect(sanitizeExternalUrl("https://www.paloalto.gov/jmz")).toBe(
+      "https://www.paloalto.gov/jmz"
+    );
+    expect(sanitizeExternalUrl("http://example.com/park")).toBe(
+      "http://example.com/park"
+    );
+    expect(sanitizeExternalUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeExternalUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
+    expect(sanitizeExternalUrl("not a url")).toBeNull();
+    expect(sanitizeExternalUrl("")).toBeNull();
+    expect(sanitizeExternalUrl(null)).toBeNull();
+  });
+
+  it("builds Maps, Website (when valid), and Hours & Info links in en and ko", () => {
+    const enLinks = buildPlaceLinks({
+      name: "Palo Alto Junior Museum & Zoo",
+      mapsQuery: "Palo Alto Junior Museum & Zoo, Palo Alto, CA",
+      websiteUrl: "https://www.cityofpaloalto.org/jmz",
+      locationLabel: "Palo Alto, CA",
+      locale: "en",
+    });
+
+    expect(enLinks.map((l) => l.kind)).toEqual(["maps", "website", "search"]);
+    expect(enLinks[0]).toEqual({
+      kind: "maps",
+      label: "Maps",
+      url: "https://www.google.com/maps/search/?api=1&query=Palo%20Alto%20Junior%20Museum%20%26%20Zoo%2C%20Palo%20Alto%2C%20CA",
+    });
+    expect(enLinks[1]).toEqual({
+      kind: "website",
+      label: "Website",
+      url: "https://www.cityofpaloalto.org/jmz",
+    });
+    expect(enLinks[2]?.label).toBe("Hours & Info");
+    expect(enLinks[2]?.url).toContain("https://www.google.com/search?q=");
+
+    const koLinks = buildPlaceLinks({
+      name: "서울숲",
+      websiteUrl: "javascript:evil()",
+      locationLabel: "성동구, 서울",
+      locale: "ko",
+    });
+
+    expect(koLinks.map((l) => l.kind)).toEqual(["maps", "search"]);
+    expect(koLinks[0]?.label).toBe("지도");
+    expect(koLinks[1]?.label).toBe("정보 검색");
+  });
+
+  it("attaches clickable Maps links to deterministic fallback place cards", async () => {
+    const { db, sqlite } = createDatabase(":memory:");
+    try {
+      seedDatabase(db);
+      const allActivities = db.select().from(activities).all();
+      const places = makeSamplePlaces().map((p) => ({
+        ...p,
+        mapsUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(p.name)}`,
+        websiteUrl:
+          p.googlePlaceId === "place_walkable_library"
+            ? "https://sfpl.org"
+            : null,
+      }));
+
+      const result = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        weather: makeWeather(),
+        timeOfDay: "morning",
+        activities: allActivities,
+        places,
+        learning: makeEmptyLearning(),
+        locationLabel: "San Francisco",
+      });
+
+      const placeCards = TIME_BUCKETS.flatMap((b) => result.buckets[b]).filter(
+        (item) => item.sourceType === "place"
+      );
+      expect(placeCards.length).toBeGreaterThan(0);
+      for (const card of placeCards) {
+        expect(card.links).toBeDefined();
+        expect(card.links!.some((l) => l.kind === "maps")).toBe(true);
+        expect(card.links!.some((l) => l.kind === "search")).toBe(true);
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+});
+
+describe("rankRecommendations (true generative + locally-grounded Gemini mode)", () => {
+  it("generates brand-new custom and place items with clickable links, strips unsafe URLs, and includes excludeTitles in prompt", async () => {
+    const { db, sqlite } = createDatabase(":memory:");
+    try {
+      seedDatabase(db);
+      const allActivities = db.select().from(activities).all();
+
+      const mockedFetch = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        buckets: {
+                          quick: [
+                            {
+                              sourceType: "custom",
+                              title: "Muffin-Tin Color Pom-Pom Rescue",
+                              description:
+                                "Drop colorful pom-poms into a muffin tin and hand Leo kitchen tongs or a spoon to rescue matching colors into a bowl. Turn it into a cheer-every-scoop mini game.",
+                              whyItFits:
+                                "Zero-mess fine-motor play for a 22-month-old right before heading out.",
+                              setting: "indoor",
+                              energyLevel: "calm",
+                              prepMinutes: 2,
+                              materials: ["Muffin tin", "Large pom-poms", "Spoon"],
+                              tags: ["fine-motor", "colors", "indoor"],
+                            },
+                          ],
+                          two_hours: [
+                            {
+                              sourceType: "place",
+                              title: "Palo Alto Junior Museum & Zoo",
+                              description:
+                                "Start at the outdoor flamingo and tortoise habitats before moving indoors to the toddler-height water and ball-drop tables. Pack a snack for the shaded courtyard benches.",
+                              whyItFits:
+                                "Tailored for a 22-month-old animal lover on a sunny Palo Alto morning.",
+                              setting: "either",
+                              energyLevel: "moderate",
+                              prepMinutes: 10,
+                              materials: ["Stroller", "Snacks", "Water bottle"],
+                              tags: ["animals", "museum", "outings"],
+                              address: "1451 Middlefield Rd, Palo Alto, CA",
+                              mapsQuery: "Palo Alto Junior Museum & Zoo, Palo Alto, CA",
+                              websiteUrl: "https://www.cityofpaloalto.org/jmz",
+                            },
+                            {
+                              sourceType: "place",
+                              title: "Rinconada Park Duck & Train Watch",
+                              description:
+                                "Stroll the shaded loop near the playground and bring a cardboard tube as a 'spyglass' to spot squirrels and birds. Stop at the toddler swings before heading home.",
+                              whyItFits:
+                                "Easy local outing in Palo Alto with gentle movement.",
+                              setting: "outdoor",
+                              energyLevel: "active",
+                              prepMinutes: 5,
+                              materials: ["Sun hat", "Water bottle"],
+                              tags: ["park", "nature", "outings"],
+                              mapsQuery: "Rinconada Park, Palo Alto, CA",
+                              websiteUrl: "javascript:alert('xss')",
+                            },
+                          ],
+                        },
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+      const result = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        weather: makeWeather(),
+        timeOfDay: "morning",
+        activities: allActivities,
+        places: makeSamplePlaces(),
+        learning: makeEmptyLearning(),
+        locationLabel: "Palo Alto, CA",
+        excludeTitles: ["Sink Water Pouring Station", "Old Playground Walk"],
+        refreshNonce: 2,
+        llmConfig: {
+          provider: "gemini",
+          apiKey: "test-gemini-key",
+          model: "gemini-2.5-flash",
+        },
+        fetchImpl: mockedFetch,
+      });
+
+      expect(mockedFetch).toHaveBeenCalledTimes(1);
+      const [, init] = mockedFetch.mock.calls[0]!;
+      const bodyObj = JSON.parse(String(init?.body ?? "{}")) as {
+        contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        generationConfig?: { temperature?: number; maxOutputTokens?: number };
+      };
+      expect(bodyObj.generationConfig?.temperature).toBe(0.75);
+      expect(bodyObj.generationConfig?.maxOutputTokens).toBe(3200);
+
+      const promptText = bodyObj.contents?.[0]?.parts?.[0]?.text ?? "";
+      expect(promptText).toContain("Avoid repeating these recently shown ideas:");
+      expect(promptText).toContain("Sink Water Pouring Station");
+      expect(promptText).toContain("Old Playground Walk");
+
+      expect(result.provider).toBe("gemini:gemini-2.5-flash");
+
+      // Brand-new custom idea in quick bucket
+      const quickTop = result.buckets.quick[0]!;
+      expect(quickTop.id).toBe("gen:quick:0");
+      expect(quickTop.sourceType).toBe("custom");
+      expect(quickTop.activityId).toBeNull();
+      expect(quickTop.placeCacheId).toBeNull();
+      expect(quickTop.title).toBe("Muffin-Tin Color Pom-Pom Rescue");
+
+      // Brand-new locally-grounded place with valid website + maps + search links
+      const jmz = result.buckets.two_hours[0]!;
+      expect(jmz.id).toBe("gen:two_hours:0");
+      expect(jmz.sourceType).toBe("place");
+      expect(jmz.links?.map((l) => l.kind)).toEqual(["maps", "website", "search"]);
+      expect(jmz.links?.find((l) => l.kind === "website")?.url).toBe(
+        "https://www.cityofpaloalto.org/jmz"
+      );
+      expect(jmz.links?.find((l) => l.kind === "maps")?.url).toContain(
+        "Palo%20Alto%20Junior%20Museum"
+      );
+
+      // Brand-new place with unsafe javascript: websiteUrl -> stripped cleanly!
+      const rinconada = result.buckets.two_hours[1]!;
+      expect(rinconada.id).toBe("gen:two_hours:1");
+      expect(rinconada.sourceType).toBe("place");
+      expect(rinconada.links?.map((l) => l.kind)).toEqual(["maps", "search"]);
+      expect(
+        rinconada.links?.some((l) => l.url.toLowerCase().includes("javascript:"))
+      ).toBe(false);
+    } finally {
       sqlite.close();
     }
   });

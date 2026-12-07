@@ -71,6 +71,8 @@ describe("getNearbyPlaces in mock mode", () => {
       );
     }
 
+    expect(first.every((p) => Boolean(p.mapsUrl?.startsWith("https://www.google.com/maps/search/?api=1&query=")))).toBe(true);
+
     // Second call within TTL reads from SQLite cache and recalculates distance
     const second = await getNearbyPlaces(db, 37.773, -122.418, {
       apiKey: "",
@@ -80,6 +82,7 @@ describe("getNearbyPlaces in mock mode", () => {
 
     expect(second.length).toBe(first.length);
     expect(second.every((p) => p.source === "cache")).toBe(true);
+    expect(second.every((p) => Boolean(p.mapsUrl?.startsWith("https://www.google.com/maps/search/?api=1&query=")))).toBe(true);
     expect(second.map((p) => p.googlePlaceId).sort()).toEqual(
       first.map((p) => p.googlePlaceId).sort()
     );
@@ -105,6 +108,7 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
                 name: "Heritage Park Playground",
                 "addr:street": "Homer Ave",
                 "addr:city": "Palo Alto",
+                website: "javascript:alert(1)",
               },
             },
             {
@@ -114,6 +118,7 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
               tags: {
                 leisure: "park",
                 name: "Rinconada Park",
+                "contact:website": "https://www.cityofpaloalto.org/parks/rinconada",
               },
             },
             {
@@ -126,6 +131,7 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
                 name: "Palo Alto Children's Library",
                 "addr:housenumber": "1276",
                 "addr:street": "Harriet St",
+                website: "https://library.cityofpaloalto.org/",
               },
             },
             {
@@ -163,12 +169,20 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
     expect(first).toHaveLength(3);
     expect(first.every((p) => p.source === "osm")).toBe(true);
     expect(first.every((p) => p.googlePlaceId.startsWith("osm:"))).toBe(true);
+    expect(first.every((p) => Boolean(p.mapsUrl?.startsWith("https://www.google.com/maps/search/?api=1&query=")))).toBe(true);
     expect(first.map((p) => p.name)).toContain("Heritage Park Playground");
     expect(first.map((p) => p.name)).toContain("Rinconada Park");
     expect(first.map((p) => p.name)).toContain("Palo Alto Children's Library");
 
     const library = first.find((p) => p.category === "library");
     expect(library?.address).toBe("1276 Harriet St");
+    expect(library?.websiteUrl).toBe("https://library.cityofpaloalto.org/");
+
+    const park = first.find((p) => p.category === "park");
+    expect(park?.websiteUrl).toBe("https://www.cityofpaloalto.org/parks/rinconada");
+
+    const playground = first.find((p) => p.category === "playground");
+    expect(playground?.websiteUrl).toBeNull();
 
     // Verify Overpass request
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -177,7 +191,7 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
     expect(init?.method).toBe("POST");
     expect(String(init?.body)).toContain("data=");
 
-    // Second call reads from SQLite cache without calling Overpass again
+    // Second call reads from SQLite cache without calling Overpass again and preserves URLs
     const second = await getNearbyPlaces(db, 37.4419, -122.143, {
       apiKey: "",
       fetchImpl: fetchMock,
@@ -187,6 +201,10 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
     expect(second).toHaveLength(3);
     expect(second.every((p) => p.source === "cache")).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const cachedLibrary = second.find((p) => p.category === "library");
+    expect(cachedLibrary?.websiteUrl).toBe("https://library.cityofpaloalto.org/");
+    expect(cachedLibrary?.mapsUrl).toBe(library?.mapsUrl);
   });
 
   it("falls back gracefully to location-grounded mock places when Overpass fails or times out", async () => {
@@ -234,6 +252,8 @@ describe("getNearbyPlaces with Google Places API (New)", () => {
                 userRatingCount: 410,
                 currentOpeningHours: { openNow: true },
                 types: ["playground", "park"],
+                websiteUri: "https://sfrecpark.org/dolores",
+                googleMapsUri: "https://maps.google.com/?cid=123456",
               },
             ],
           }),
@@ -254,6 +274,7 @@ describe("getNearbyPlaces with Google Places API (New)", () => {
                 userRatingCount: 620,
                 currentOpeningHours: { openNow: true },
                 types: ["library"],
+                websiteUri: "https://sfpl.org/locations/main-library",
               },
             ],
           }),
@@ -281,6 +302,14 @@ describe("getNearbyPlaces with Google Places API (New)", () => {
       "SF Public Library — Main Children's Center"
     );
 
+    const dolores = first.find((p) => p.googlePlaceId === "ChIJ_playground_1");
+    expect(dolores?.websiteUrl).toBe("https://sfrecpark.org/dolores");
+    expect(dolores?.mapsUrl).toBe("https://maps.google.com/?cid=123456");
+
+    const sfpl = first.find((p) => p.googlePlaceId === "ChIJ_library_1");
+    expect(sfpl?.websiteUrl).toBe("https://sfpl.org/locations/main-library");
+    expect(sfpl?.mapsUrl).toContain("https://www.google.com/maps/search/?api=1&query=");
+
     // Verify headers sent to Google Places API (New)
     expect(fetchMock).toHaveBeenCalledTimes(5);
     const [url, init] = fetchMock.mock.calls[0]!;
@@ -289,8 +318,10 @@ describe("getNearbyPlaces with Google Places API (New)", () => {
     const headers = init?.headers as Record<string, string>;
     expect(headers["X-Goog-Api-Key"]).toBe("test-google-key");
     expect(headers["X-Goog-FieldMask"]).toContain("places.displayName");
+    expect(headers["X-Goog-FieldMask"]).toContain("places.websiteUri");
+    expect(headers["X-Goog-FieldMask"]).toContain("places.googleMapsUri");
 
-    // Second call hits SQLite cache without calling fetch again
+    // Second call hits SQLite cache without calling fetch again and preserves URLs
     const second = await getNearbyPlaces(db, 37.7749, -122.4194, {
       apiKey: "test-google-key",
       fetchImpl: fetchMock,
@@ -300,6 +331,10 @@ describe("getNearbyPlaces with Google Places API (New)", () => {
     expect(second).toHaveLength(2);
     expect(second.every((p) => p.source === "cache")).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    const cachedDolores = second.find((p) => p.googlePlaceId === "ChIJ_playground_1");
+    expect(cachedDolores?.websiteUrl).toBe("https://sfrecpark.org/dolores");
+    expect(cachedDolores?.mapsUrl).toBe("https://maps.google.com/?cid=123456");
   });
 
   it("falls back gracefully to mock outings on HTTP 500", async () => {

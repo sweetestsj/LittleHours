@@ -15,6 +15,8 @@ const GOOGLE_PLACES_FIELD_MASK = [
   "places.userRatingCount",
   "places.currentOpeningHours",
   "places.types",
+  "places.websiteUri",
+  "places.googleMapsUri",
 ].join(",");
 
 const PLACES_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -73,6 +75,8 @@ interface GooglePlaceResult {
   userRatingCount?: number;
   currentOpeningHours?: { openNow?: boolean; weekdayDescriptions?: string[] };
   types?: string[];
+  websiteUri?: string;
+  googleMapsUri?: string;
 }
 
 interface GooglePlacesNearbyResponse {
@@ -180,6 +184,87 @@ function formatOpenStatusLabel(isOpenNow: boolean | null): string {
   return "Hours unavailable";
 }
 
+function sanitizePlaceUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function buildDefaultMapsUrl(input: {
+  name: string;
+  address?: string | null;
+  isMock?: boolean;
+  locationLabel?: string;
+  lat: number;
+  lng: number;
+}): string {
+  const query = input.isMock
+    ? `${input.name} near ${input.locationLabel?.trim() || `${input.lat.toFixed(3)},${input.lng.toFixed(3)}`}`
+    : input.address
+      ? `${input.name} ${input.address}`
+      : input.name;
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+}
+
+function extractUrlsFromRawPayload(row: PlaceCache): {
+  websiteUrl: string | null;
+  mapsUrl: string;
+} {
+  let websiteUrl: string | null = null;
+  let mapsUrl: string | null = null;
+  let isMock = row.googlePlaceId.startsWith("mock:");
+  let locationLabel: string | undefined;
+
+  if (row.rawPayloadJson) {
+    try {
+      const parsed = JSON.parse(row.rawPayloadJson) as Record<string, unknown>;
+      if (typeof parsed.websiteUrl === "string") {
+        websiteUrl = sanitizePlaceUrl(parsed.websiteUrl);
+      } else if (typeof parsed.websiteUri === "string") {
+        websiteUrl = sanitizePlaceUrl(parsed.websiteUri);
+      }
+
+      if (typeof parsed.mapsUrl === "string") {
+        mapsUrl = sanitizePlaceUrl(parsed.mapsUrl);
+      } else if (typeof parsed.googleMapsUri === "string") {
+        mapsUrl = sanitizePlaceUrl(parsed.googleMapsUri);
+      }
+
+      if (parsed.mock === true) {
+        isMock = true;
+      }
+      if (typeof parsed.locationLabel === "string" && parsed.locationLabel.trim()) {
+        locationLabel = parsed.locationLabel.trim();
+      }
+    } catch {
+      // Ignore malformed cached payload
+    }
+  }
+
+  return {
+    websiteUrl,
+    mapsUrl:
+      mapsUrl ??
+      buildDefaultMapsUrl({
+        name: row.name,
+        address: row.address,
+        isMock,
+        locationLabel,
+        lat: row.lat,
+        lng: row.lng,
+      }),
+  };
+}
+
 function mapCacheRowToLocalPlace(
   row: PlaceCache,
   originLat: number,
@@ -188,6 +273,7 @@ function mapCacheRowToLocalPlace(
 ): LocalPlace {
   const category = toPlaceCategory(row.category);
   const distanceMeters = haversineDistanceMeters(originLat, originLng, row.lat, row.lng);
+  const { websiteUrl, mapsUrl } = extractUrlsFromRawPayload(row);
 
   return {
     id: row.id,
@@ -205,6 +291,8 @@ function mapCacheRowToLocalPlace(
     openStatusLabel: formatOpenStatusLabel(row.isOpenNow),
     suggestedBucket: suggestTimeBucket(category, distanceMeters),
     isOutdoor: isOutdoorCategory(category),
+    websiteUrl,
+    mapsUrl,
     source,
   };
 }
@@ -329,6 +417,14 @@ function buildMockPlaces(
 
   return defs.map((def) => {
     const coords = offset(def.northMeters, def.eastMeters);
+    const mapsUrl = buildDefaultMapsUrl({
+      name: def.name,
+      address: def.address,
+      isMock: true,
+      locationLabel: cleanLabel,
+      lat: coords.lat,
+      lng: coords.lng,
+    });
     return {
       googlePlaceId: `mock:${areaKey}:${def.slug}`,
       category: def.category,
@@ -340,7 +436,13 @@ function buildMockPlaces(
       userRatingCount: def.userRatingCount,
       openingHoursJson: null,
       isOpenNow: def.isOpenNow,
-      rawPayloadJson: JSON.stringify({ mock: true, slug: def.slug }),
+      rawPayloadJson: JSON.stringify({
+        mock: true,
+        slug: def.slug,
+        locationLabel: cleanLabel || null,
+        websiteUrl: null,
+        mapsUrl,
+      }),
     };
   });
 }
@@ -398,11 +500,22 @@ async function fetchGooglePlacesForCategory(
         continue;
       }
 
+      const address = place.formattedAddress ?? null;
+      const websiteUrl = sanitizePlaceUrl(place.websiteUri);
+      const mapsUrl =
+        sanitizePlaceUrl(place.googleMapsUri) ??
+        buildDefaultMapsUrl({
+          name,
+          address,
+          lat: pLat,
+          lng: pLng,
+        });
+
       results.push({
         googlePlaceId: id,
         category: spec.category,
         name,
-        address: place.formattedAddress ?? null,
+        address,
         lat: pLat,
         lng: pLng,
         rating: typeof place.rating === "number" ? place.rating : null,
@@ -415,7 +528,11 @@ async function fetchGooglePlacesForCategory(
           typeof place.currentOpeningHours?.openNow === "boolean"
             ? place.currentOpeningHours.openNow
             : null,
-        rawPayloadJson: JSON.stringify(place),
+        rawPayloadJson: JSON.stringify({
+          ...place,
+          websiteUrl,
+          mapsUrl,
+        }),
       });
     }
 
@@ -576,11 +693,20 @@ async function fetchOsmOverpassPlaces(
         continue;
       }
 
+      const address = buildOsmAddress(tags);
+      const websiteUrl = sanitizePlaceUrl(tags.website ?? tags["contact:website"]);
+      const mapsUrl = buildDefaultMapsUrl({
+        name,
+        address,
+        lat: pLat,
+        lng: pLng,
+      });
+
       const candidate: NormalizedPlaceCandidate = {
         googlePlaceId: `osm:${elType}:${elId}`,
         category,
         name,
-        address: buildOsmAddress(tags),
+        address,
         lat: pLat,
         lng: pLng,
         rating: null,
@@ -589,7 +715,11 @@ async function fetchOsmOverpassPlaces(
           ? JSON.stringify({ osmOpeningHours: tags.opening_hours })
           : null,
         isOpenNow: null,
-        rawPayloadJson: JSON.stringify(el),
+        rawPayloadJson: JSON.stringify({
+          ...el,
+          websiteUrl,
+          mapsUrl,
+        }),
       };
 
       byName.set(normalizedKey, { candidate, distanceMeters });
