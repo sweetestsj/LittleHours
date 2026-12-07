@@ -65,7 +65,7 @@ mkdir -p data
 docker compose up -d --build
 ```
 
-> **Note:** `docker-compose.yml` binds the container port strictly to `127.0.0.1:3000:3000` (localhost only). This prevents exposing LittleHours directly on your local Wi-Fi/LAN while letting Tailscale Serve proxy it securely over HTTPS.
+> **Note:** `docker-compose.yml` binds the container port strictly to `127.0.0.1:4370:4370` (localhost only). This prevents exposing LittleHours directly on your local Wi-Fi/LAN while letting Tailscale Serve proxy it securely over HTTPS.
 
 ### Verify Health
 
@@ -74,7 +74,7 @@ docker compose up -d --build
 docker compose ps
 
 # Hit the health endpoint directly
-curl -s http://127.0.0.1:3000/api/health
+curl -s http://127.0.0.1:4370/api/health
 ```
 
 Expected response:
@@ -142,7 +142,7 @@ mkdir -p data
 4. Verify it is running:
 
    ```bash
-   curl -s http://127.0.0.1:3000/api/health
+   curl -s http://127.0.0.1:4370/api/health
    ```
 
 ### Managing the `launchd` Service
@@ -167,7 +167,7 @@ Both **iOS Safari** and **Android Chrome** require a **secure HTTPS context** fo
 1. **PWA Installation ("Add to Home Screen")** and Service Worker registration.
 2. **Browser GPS Geolocation (`navigator.geolocation`)** for local weather and nearby outings.
 
-Accessing the Mac mini over plain `http://192.168.x.x:3000` will block geolocation and degrade PWA behavior. **Tailscale Serve** solves this in one command by automatically provisioning trusted Let's Encrypt TLS certificates for your Mac mini's private `.ts.net` domain.
+Accessing the Mac mini over plain `http://192.168.x.x:4370` will block geolocation and degrade PWA behavior. **Tailscale Serve** solves this in one command by automatically provisioning trusted Let's Encrypt TLS certificates for your Mac mini's private `.ts.net` domain.
 
 ### Setup Steps
 
@@ -176,7 +176,7 @@ Accessing the Mac mini over plain `http://192.168.x.x:3000` will block geolocati
 3. On your Mac mini, proxy `https://` traffic on your tailnet to the local LittleHours server:
 
    ```bash
-   tailscale serve --bg http://127.0.0.1:3000
+   tailscale serve --bg http://127.0.0.1:4370
    ```
 
 4. Verify the active serve configuration and copy your HTTPS URL:
@@ -188,7 +188,7 @@ Accessing the Mac mini over plain `http://192.168.x.x:3000` will block geolocati
    You will see a private URL like:
    ```text
    https://<mac-mini-name>.<your-tailnet>.ts.net (tailnet only)
-   |-- / proxy http://127.0.0.1:3000
+   |-- / proxy http://127.0.0.1:4370
    ```
 
 ### Install as a Home-Screen PWA on Your Phone
@@ -202,7 +202,7 @@ Accessing the Mac mini over plain `http://192.168.x.x:3000` will block geolocati
   2. Tap the **⋮** menu → **Install app** (or **Add to Home Screen**).
 
 ### Why No App Login Is Needed for v1
-- LittleHours only listens on `127.0.0.1:3000` on your Mac mini — it is unreachable from your home LAN or the public internet.
+- LittleHours only listens on `127.0.0.1:4370` on your Mac mini — it is unreachable from your home LAN or the public internet.
 - `tailscale serve` restricts access strictly to authenticated devices in your private tailnet (e.g., your phone and your partner's phone).
 
 ---
@@ -212,8 +212,8 @@ Accessing the Mac mini over plain `http://192.168.x.x:3000` will block geolocati
 If you later want to share LittleHours with babysitters, grandparents, or friends outside your Tailscale tailnet, **add an authentication layer before exposing it publicly**:
 
 ### Option 1: Cloudflare Tunnel + Cloudflare Access (Zero Code Changes)
-Keep LittleHours bound to `127.0.0.1:3000` and publish it through a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) protected by **Cloudflare Access** (Zero Trust):
-1. Run `cloudflared` on the Mac mini pointing your hostname (e.g. `littlehours.yourdomain.com`) to `http://127.0.0.1:3000`.
+Keep LittleHours bound to `127.0.0.1:4370` and publish it through a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) protected by **Cloudflare Access** (Zero Trust):
+1. Run `cloudflared` on the Mac mini pointing your hostname (e.g. `littlehours.yourdomain.com`) to `http://127.0.0.1:4370`.
 2. In Cloudflare Zero Trust → **Access → Applications**, create a Self-Hosted application for `littlehours.yourdomain.com`.
 3. Add an Allow policy restricted to specific email addresses (one-time PIN via email or Google/Apple SSO).
 
@@ -221,10 +221,10 @@ No ports need to be opened on your home router, and no authentication code needs
 
 ### Option 2: Tailscale Funnel + Reverse Proxy / App Auth
 If you want to expose LittleHours publicly via `tailscale funnel`:
-- Put a reverse proxy with authentication (such as **Caddy** with `basic_auth` or **Authelia**) in front of `http://127.0.0.1:3000`, **or**
+- Put a reverse proxy with authentication (such as **Caddy** with `basic_auth` or **Authelia**) in front of `http://127.0.0.1:4370`, **or**
 - Add Next.js session/middleware authentication (`src/middleware.ts`) before running `tailscale funnel`.
 
-> **Warning:** Never run `tailscale funnel` directly against `http://127.0.0.1:3000` without an authentication layer in front of it, as Funnel makes the endpoint reachable by anyone on the public internet.
+> **Warning:** Never run `tailscale funnel` directly against `http://127.0.0.1:4370` without an authentication layer in front of it, as Funnel makes the endpoint reachable by anyone on the public internet.
 
 ---
 

@@ -11,10 +11,13 @@ import {
   Sparkles,
   ThumbsDown,
 } from "lucide-react";
-import { TIME_BUCKET_META, type HistorySourceType, type TimeBucket } from "@/db/schema";
+import type { HistorySourceType, TimeBucket } from "@/db/schema";
+import { getDictionary, type Dictionary } from "@/lib/i18n";
+import type { Locale } from "@/lib/types";
 
 export interface HistoryViewProps {
   refreshKey?: number;
+  locale?: Locale;
 }
 
 interface HistoryEntry {
@@ -43,40 +46,39 @@ interface HistoryApiResponse {
   sessionsCount: number;
 }
 
-const RATING_META: Record<
+const RATING_STYLES: Record<
   1 | 2 | 3 | 4 | 5,
-  { label: string; badgeClass: string; textClass: string }
+  { badgeClass: string; textClass: string }
 > = {
   1: {
-    label: "Flop",
     badgeClass: "bg-rate-1 text-white",
     textClass: "text-rate-1",
   },
   2: {
-    label: "Meh",
     badgeClass: "bg-rate-2 text-white",
     textClass: "text-rate-2",
   },
   3: {
-    label: "Okay",
     badgeClass: "bg-rate-3 text-ink",
     textClass: "text-amber-deep",
   },
   4: {
-    label: "Hit",
     badgeClass: "bg-rate-4 text-white",
     textClass: "text-sage",
   },
   5: {
-    label: "Loved",
     badgeClass: "bg-rate-5 text-white",
     textClass: "text-rate-5",
   },
 };
 
-function getRatingMeta(rating: number | null) {
+function getRatingMeta(rating: number | null, dict: Dictionary) {
   if (rating === 1 || rating === 2 || rating === 3 || rating === 4 || rating === 5) {
-    return RATING_META[rating];
+    const scaleEntry = dict.feedback.scale.find((item) => item.score === rating);
+    return {
+      ...RATING_STYLES[rating],
+      label: scaleEntry?.label ?? String(rating),
+    };
   }
   return null;
 }
@@ -85,17 +87,21 @@ function formatTagLabel(tag: string): string {
   return tag.replace(/[_-]+/g, " ").trim();
 }
 
-function formatRelativeDate(timestampMs: number): string {
+function formatRelativeDate(
+  timestampMs: number,
+  dict: Dictionary,
+  locale: Locale
+): string {
   const now = Date.now();
   const diffMs = now - timestampMs;
 
   if (diffMs < 60_000) {
-    return "Just now";
+    return dict.history.justNow;
   }
 
   const diffMinutes = Math.floor(diffMs / 60_000);
   if (diffMinutes < 60) {
-    return `${diffMinutes}m ago`;
+    return locale === "ko" ? `${diffMinutes}분 전` : `${diffMinutes}m ago`;
   }
 
   const diffHours = Math.floor(diffMinutes / 60);
@@ -107,7 +113,7 @@ function formatRelativeDate(timestampMs: number): string {
       entryDate.getMonth() === today.getMonth() &&
       entryDate.getDate() === today.getDate()
     ) {
-      return `${diffHours}h ago`;
+      return dict.history.hoursAgo(diffHours);
     }
   }
 
@@ -123,32 +129,39 @@ function formatRelativeDate(timestampMs: number): string {
   );
 
   if (dayDiff === 1) {
-    return "Yesterday";
+    return dict.history.yesterday;
   }
 
   if (dayDiff > 1 && dayDiff < 7) {
-    return `${dayDiff}d ago`;
+    return dict.history.daysAgo(dayDiff);
   }
 
   const sameYear = entryDate.getFullYear() === new Date(now).getFullYear();
-  return entryDate.toLocaleDateString("en-US", {
+  return entryDate.toLocaleDateString(locale === "ko" ? "ko-KR" : "en-US", {
     month: "short",
     day: "numeric",
     ...(sameYear ? {} : { year: "numeric" }),
   });
 }
 
-function getSourceMeta(sourceType: HistorySourceType): {
+function getSourceMeta(
+  sourceType: HistorySourceType,
+  dict: Dictionary,
+  locale: Locale
+): {
   label: string;
   isOuting: boolean;
 } {
   if (sourceType === "place") {
-    return { label: "Outing", isOuting: true };
+    return { label: dict.card.nearbyOuting, isOuting: true };
   }
   if (sourceType === "custom") {
-    return { label: "Custom", isOuting: false };
+    return {
+      label: locale === "ko" ? "직접 기록" : "Custom",
+      isOuting: false,
+    };
   }
-  return { label: "At Home", isOuting: false };
+  return { label: dict.card.atHome, isOuting: false };
 }
 
 function HistorySkeleton() {
@@ -200,7 +213,11 @@ function HistorySkeleton() {
   );
 }
 
-export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
+export function HistoryView({
+  refreshKey = 0,
+  locale = "en",
+}: HistoryViewProps) {
+  const dict = getDictionary(locale);
   const [data, setData] = useState<HistoryApiResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -221,7 +238,12 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
           const body = (await res.json().catch(() => null)) as {
             error?: string;
           } | null;
-          throw new Error(body?.error || "Could not load your activity history.");
+          throw new Error(
+            body?.error ||
+              (locale === "ko"
+                ? "활동 기록을 불러오지 못했어요."
+                : "Could not load your activity history.")
+          );
         }
 
         const json = (await res.json()) as HistoryApiResponse;
@@ -234,7 +256,9 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
         setError(
           err instanceof Error
             ? err.message
-            : "Something went wrong loading history."
+            : locale === "ko"
+              ? "활동 기록을 불러오는 중 오류가 발생했어요."
+              : "Something went wrong loading history."
         );
       } finally {
         if (!controller.signal.aborted) {
@@ -245,7 +269,7 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
 
     void fetchHistory();
     return () => controller.abort();
-  }, [refreshKey, retryCount]);
+  }, [refreshKey, retryCount, locale]);
 
   function handleRetry() {
     setLoading(true);
@@ -267,7 +291,7 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
           <AlertCircle className="h-6 w-6" aria-hidden="true" />
         </div>
         <h2 className="mt-3 font-display text-lg font-semibold text-ink">
-          Couldn&apos;t load history
+          {locale === "ko" ? "기록을 불러오지 못했어요" : "Couldn't load history"}
         </h2>
         <p className="mt-1.5 text-sm leading-relaxed text-muted">{error}</p>
         <button
@@ -276,7 +300,7 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
           className="mt-4 inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl bg-terracotta px-5 py-2.5 text-sm font-semibold text-white transition active:scale-[0.98] hover:bg-terracotta-deep"
         >
           <RefreshCw className="h-4 w-4" aria-hidden="true" />
-          Try Again
+          {dict.history.retry}
         </button>
       </div>
     );
@@ -306,7 +330,7 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
             onClick={handleRetry}
             className="shrink-0 rounded-xl bg-card px-3 py-1.5 text-xs font-semibold text-terracotta shadow-2xs ring-1 ring-warm-border"
           >
-            Retry
+            {dict.history.retry}
           </button>
         </div>
       )}
@@ -326,20 +350,22 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
                 id="learned-preferences-heading"
                 className="font-display text-lg font-semibold leading-tight text-ink"
               >
-                Learned Preferences
+                {dict.history.learnedTitle}
               </h2>
               <p className="text-xs text-muted">
-                Shapes future activity picks automatically
+                {locale === "ko"
+                  ? "다음 추천에 자동으로 반영됩니다"
+                  : "Shapes future activity picks automatically"}
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="inline-flex items-center rounded-full bg-sand px-2.5 py-1 text-xs font-semibold text-ink">
-              {ratedCount} {ratedCount === 1 ? "rated" : "rated"}
+              {dict.history.ratedBadge(ratedCount)}
             </span>
             <span className="inline-flex items-center rounded-full bg-linen px-2.5 py-1 text-xs font-medium text-muted ring-1 ring-warm-border">
-              {sessionsCount} {sessionsCount === 1 ? "session" : "sessions"}
+              {dict.history.sessionsBadge(sessionsCount)}
             </span>
           </div>
         </div>
@@ -347,7 +373,7 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
         <p className="mt-4 text-sm leading-relaxed text-ink/90">
           {hasLearnedPreferences && preferenceSummary
             ? preferenceSummary.summaryText
-            : "Rate a few activities on the 1–5 scale and LittleHours will start learning what lights up your toddler—and what to skip next time."}
+            : dict.history.starterSummary}
         </p>
 
         {preferenceSummary &&
@@ -358,7 +384,7 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
                 <div>
                   <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold tracking-wide text-sage uppercase">
                     <Heart className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Hits so far</span>
+                    <span>{dict.history.lovedTags}</span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {preferenceSummary.topTags.map((tag) => (
@@ -377,7 +403,7 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
                 <div>
                   <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold tracking-wide text-terracotta uppercase">
                     <ThumbsDown className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Less interested in</span>
+                    <span>{dict.history.skipTags}</span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {preferenceSummary.avoidTags.map((tag) => (
@@ -402,12 +428,12 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
             id="recent-activity-heading"
             className="font-display text-lg font-semibold text-ink"
           >
-            Recent Activity Log
+            {dict.history.recentTitle}
           </h2>
           {loading && (
             <span className="inline-flex items-center gap-1.5 text-xs text-muted">
               <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-              Updating…
+              {locale === "ko" ? "불러오는 중…" : "Updating…"}
             </span>
           )}
         </div>
@@ -415,22 +441,23 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
         {history.length === 0 ? (
           <div className="rounded-3xl border border-dashed border-warm-border bg-card/70 px-5 py-8 text-center">
             <p className="font-display text-base font-semibold text-ink">
-              No logged activities yet
+              {dict.history.emptyTitle}
             </p>
             <p className="mt-1.5 text-sm leading-relaxed text-muted">
-              Once you try an idea from Today and tap how it went, it&apos;ll
-              appear right here.
+              {dict.history.emptyBody}
             </p>
           </div>
         ) : (
           <ul className="space-y-3">
             {history.map((entry) => {
-              const ratingMeta = getRatingMeta(entry.rating);
-              const sourceMeta = getSourceMeta(entry.sourceType);
+              const ratingMeta = getRatingMeta(entry.rating, dict);
+              const sourceMeta = getSourceMeta(entry.sourceType, dict, locale);
               const bucketLabel =
-                TIME_BUCKET_META[entry.timeBucket]?.label ?? entry.timeBucket;
+                dict.timeBuckets[entry.timeBucket]?.label ?? entry.timeBucket;
               const relativeDate = formatRelativeDate(
-                entry.completedAt ?? entry.createdAt
+                entry.completedAt ?? entry.createdAt,
+                dict,
+                locale
               );
 
               return (
@@ -472,7 +499,11 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
                     {ratingMeta && entry.rating !== null ? (
                       <div
                         className="flex shrink-0 flex-col items-center"
-                        aria-label={`Rated ${entry.rating} out of 5: ${ratingMeta.label}`}
+                        aria-label={
+                          locale === "ko"
+                            ? `5점 중 ${entry.rating}점: ${ratingMeta.label}`
+                            : `Rated ${entry.rating} out of 5: ${ratingMeta.label}`
+                        }
                       >
                         <span
                           className={`inline-flex h-9 min-w-9 items-center justify-center rounded-2xl px-2.5 text-sm font-bold shadow-2xs ${ratingMeta.badgeClass}`}
@@ -487,7 +518,7 @@ export function HistoryView({ refreshKey = 0 }: HistoryViewProps) {
                       </div>
                     ) : (
                       <span className="shrink-0 rounded-full bg-sand px-2.5 py-1 text-xs font-medium text-muted">
-                        Unrated
+                        {locale === "ko" ? "미평가" : "Unrated"}
                       </span>
                     )}
                   </div>

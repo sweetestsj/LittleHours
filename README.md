@@ -47,7 +47,7 @@ cp .env.example .env
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) in your browser. The SQLite database (`./data/littlehours.db`) is automatically initialized and seeded on first request.
+Open [http://localhost:4370](http://localhost:4370) in your browser. The SQLite database (`./data/littlehours.db`) is automatically initialized and seeded on first request.
 
 ### Useful Scripts
 

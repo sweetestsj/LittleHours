@@ -41,7 +41,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV HOSTNAME=0.0.0.0
-ENV PORT=3000
+ENV PORT=4370
 ENV DATABASE_PATH=/app/data/littlehours.db
 
 # Create non-root user and persistent SQLite data directory
@@ -58,9 +58,9 @@ COPY --from=builder --chown=nextjs:nodejs /app/node_modules/better-sqlite3 ./nod
 
 USER nextjs
 
-EXPOSE 3000
+EXPOSE 4370
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:3000/api/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));"
+  CMD node -e "fetch('http://127.0.0.1:4370/api/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));"
 
 CMD ["node", "server.js"]

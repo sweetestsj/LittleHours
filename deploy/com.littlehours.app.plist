@@ -35,7 +35,7 @@
     <key>HOSTNAME</key>
     <string>127.0.0.1</string>
     <key>PORT</key>
-    <string>3000</string>
+    <string>4370</string>
     <key>DATABASE_PATH</key>
     <string>/Users/YOUR_USERNAME/LittleHours/data/littlehours.db</string>
 

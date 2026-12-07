@@ -6,14 +6,14 @@ services:
     # Bind strictly to localhost so Tailscale Serve proxies privately
     # without exposing the app directly on your home LAN.
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:4370:4370"
     env_file:
       - path: .env
         required: false
     environment:
       NODE_ENV: production
       HOSTNAME: "0.0.0.0"
-      PORT: "3000"
+      PORT: "4370"
       DATABASE_PATH: /app/data/littlehours.db
     volumes:
       - ./data:/app/data
@@ -23,7 +23,7 @@ services:
           "CMD",
           "node",
           "-e",
-          "fetch('http://127.0.0.1:3000/api/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));",
+          "fetch('http://127.0.0.1:4370/api/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));",
         ]
       interval: 30s
       timeout: 5s

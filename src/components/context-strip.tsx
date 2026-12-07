@@ -2,6 +2,7 @@
 
 import {
   Baby,
+  ChevronDown,
   ChevronRight,
   Clock,
   CloudRain,
@@ -14,8 +15,11 @@ import {
   ThermometerSun,
   TriangleAlert,
 } from "lucide-react";
+import { formatLocalizedAge, getDictionary } from "@/lib/i18n";
 import type {
   ChildProfileView,
+  Locale,
+  TimeOfDay,
   WeatherCondition,
   WeatherSnapshot,
 } from "@/lib/types";
@@ -28,12 +32,15 @@ export type GpsStatus =
   | "unavailable";
 
 export interface ContextStripProps {
+  locale?: Locale;
   child: ChildProfileView | null;
   weather: WeatherSnapshot | null;
+  timeOfDay?: TimeOfDay | null;
   timeOfDayLabel: string | null;
   locationLabel: string | null;
   gpsStatus: GpsStatus;
-  onRequestGps: () => void;
+  onOpenLocation?: () => void;
+  onRequestGps?: () => void;
   onOpenProfile: () => void;
   loading?: boolean;
 }
@@ -62,33 +69,50 @@ function WeatherIcon({ condition }: { condition: WeatherCondition }) {
 }
 
 export function ContextStrip({
+  locale = "en",
   child,
   weather,
+  timeOfDay,
   timeOfDayLabel,
   locationLabel,
   gpsStatus,
+  onOpenLocation,
   onRequestGps,
   onOpenProfile,
   loading = false,
 }: ContextStripProps) {
+  const dict = getDictionary(locale);
   const isLocating = gpsStatus === "locating";
+  const handleLocationTap = onOpenLocation ?? onRequestGps;
+
+  const localizedAge = child
+    ? formatLocalizedAge(child.ageMonths, locale)
+    : null;
+
+  const resolvedTimeOfDay = timeOfDay
+    ? dict.timeOfDay[timeOfDay]
+    : timeOfDayLabel;
+
+  const temperatureDisplay = weather
+    ? locale === "ko"
+      ? `${Math.round(weather.temperatureC)}°C`
+      : `${Math.round(weather.temperatureF)}°F`
+    : null;
 
   const gpsText = (() => {
-    if (isLocating) return "Locating…";
+    if (isLocating) return dict.context.locating;
     if (locationLabel) return locationLabel;
-    if (gpsStatus === "granted") return "Using GPS";
-    if (gpsStatus === "denied") return "Location off";
-    if (gpsStatus === "unavailable") return "GPS unavailable";
-    return "Use GPS";
+    if (gpsStatus === "granted") return dict.context.usingGps;
+    return dict.context.setLocation;
   })();
 
   const gpsAriaLabel = isLocating
-    ? "Locating your position"
-    : `Update location (currently ${gpsText})`;
+    ? dict.context.locating
+    : `${dict.context.changeLocation}: ${gpsText}`;
 
   return (
     <section
-      aria-label="Current context"
+      aria-label={dict.appSubtitle}
       className="rounded-3xl border border-warm-border bg-card/90 p-3 shadow-[0_2px_10px_rgba(42,33,27,0.04)]"
     >
       <div className="flex flex-wrap items-center gap-2">
@@ -97,9 +121,9 @@ export function ContextStrip({
           type="button"
           onClick={onOpenProfile}
           aria-label={
-            child
-              ? `Edit child profile: ${child.name}, ${child.ageLabel}`
-              : "Open child profile"
+            child && localizedAge
+              ? `${dict.profile.title}: ${child.name}, ${localizedAge}`
+              : dict.profile.title
           }
           className="inline-flex min-h-11 items-center gap-2 rounded-full border border-terracotta/25 bg-terracotta/10 px-3.5 py-2 text-xs font-semibold text-terracotta-deep transition hover:bg-terracotta/15 active:scale-[0.98]"
         >
@@ -108,9 +132,9 @@ export function ContextStrip({
             <span className="inline-block h-3.5 w-24 animate-pulse rounded-full bg-terracotta/20" />
           ) : (
             <span className="truncate max-w-[180px]">
-              {child
-                ? `${child.name} · ${child.ageLabel}`
-                : "Set up child profile"}
+              {child && localizedAge
+                ? `${child.name} · ${localizedAge}`
+                : dict.profile.title}
             </span>
           )}
           <ChevronRight
@@ -123,16 +147,16 @@ export function ContextStrip({
         <div
           className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-warm-border bg-linen px-3.5 py-2 text-xs font-medium text-ink"
           aria-label={
-            weather
-              ? `Weather: ${Math.round(weather.temperatureF)} degrees Fahrenheit, ${weather.summary}`
-              : "Loading weather"
+            weather && temperatureDisplay
+              ? `${temperatureDisplay}, ${weather.summary}`
+              : dict.context.weatherLoading
           }
         >
-          {weather ? (
+          {weather && temperatureDisplay ? (
             <>
               <WeatherIcon condition={weather.condition} />
               <span>
-                {Math.round(weather.temperatureF)}°F · {weather.summary}
+                {temperatureDisplay} · {weather.summary}
               </span>
             </>
           ) : (
@@ -141,17 +165,17 @@ export function ContextStrip({
                 className="h-4 w-4 shrink-0 text-muted/60"
                 aria-hidden
               />
-              <span className="inline-block h-3.5 w-24 animate-pulse rounded-full bg-sand" />
+              <span className="text-muted">{dict.context.weatherLoading}</span>
             </>
           )}
         </div>
 
         {/* Time of day pill */}
-        {(timeOfDayLabel || loading) && (
+        {(resolvedTimeOfDay || loading) && (
           <div className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-warm-border bg-linen px-3.5 py-2 text-xs font-medium text-muted">
             <Clock className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
-            {timeOfDayLabel ? (
-              <span>{timeOfDayLabel}</span>
+            {resolvedTimeOfDay ? (
+              <span>{resolvedTimeOfDay}</span>
             ) : (
               <span className="inline-block h-3.5 w-16 animate-pulse rounded-full bg-sand" />
             )}
@@ -162,11 +186,10 @@ export function ContextStrip({
         <button
           type="button"
           onClick={() => {
-            if (!isLocating) {
-              onRequestGps();
-            }
+            if (isLocating && !onOpenLocation) return;
+            handleLocationTap?.();
           }}
-          disabled={isLocating}
+          disabled={isLocating && !onOpenLocation}
           aria-label={gpsAriaLabel}
           className={`inline-flex min-h-11 items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-medium transition active:scale-[0.98] disabled:cursor-wait ${
             gpsStatus === "granted"
@@ -187,6 +210,12 @@ export function ContextStrip({
             <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden />
           )}
           <span className="truncate max-w-[160px]">{gpsText}</span>
+          {!isLocating && (
+            <ChevronDown
+              className="h-3.5 w-3.5 shrink-0 opacity-70"
+              aria-hidden
+            />
+          )}
         </button>
       </div>
 
