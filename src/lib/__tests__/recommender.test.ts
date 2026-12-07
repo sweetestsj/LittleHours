@@ -16,6 +16,7 @@ import {
 import {
   buildPlaceLinks,
   clearGeminiModelCache,
+  parseLlmBucketsJson,
   parseRefinementConstraints,
   rankRecommendations,
   sanitizeExternalUrl,
@@ -918,7 +919,7 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
         generationConfig?: { temperature?: number; maxOutputTokens?: number };
       };
       expect(bodyObj.generationConfig?.temperature).toBe(0.75);
-      expect(bodyObj.generationConfig?.maxOutputTokens).toBe(3200);
+      expect(bodyObj.generationConfig?.maxOutputTokens).toBe(8192);
 
       const promptText = bodyObj.contents?.[0]?.parts?.[0]?.text ?? "";
       expect(promptText).toContain("Avoid repeating these recently shown ideas:");
@@ -1062,5 +1063,25 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
       clearGeminiModelCache();
       sqlite.close();
     }
+  });
+
+  it("recovers complete bucket items when Gemini JSON is truncated mid-string near the end", () => {
+    const truncated = `{
+      "buckets": {
+        "quick": [
+          {"sourceType":"custom","title":"Colander Pipe-Cleaner Threading","description":"Flip a colander upside down and poke pipe cleaners through the holes.","whyItFits":"Great fine-motor challenge for 22m."}
+        ],
+        "one_hour": [
+          {"sourceType":"place","title":"Cozby Library Storytime","description":"Visit the children's wing for board books and wooden train table.","whyItFits":"Shaded indoor fun in Coppell."},
+          {"sourceType":"custom","title":"Truncated item","description":"This string gets cut off mid-sentence before closing`;
+
+    const recovered = parseLlmBucketsJson(truncated) as {
+      buckets: Record<string, Array<{ title: string }>>;
+    };
+
+    expect(recovered.buckets.quick).toHaveLength(1);
+    expect(recovered.buckets.quick[0]?.title).toBe("Colander Pipe-Cleaner Threading");
+    expect(recovered.buckets.one_hour).toHaveLength(1);
+    expect(recovered.buckets.one_hour[0]?.title).toBe("Cozby Library Storytime");
   });
 });
