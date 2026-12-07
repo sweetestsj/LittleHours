@@ -7,16 +7,21 @@ import {
   CheckCircle2,
   Clock3,
   RefreshCw,
+  Shuffle,
   Sparkles,
   UserRound,
 } from "lucide-react";
+import { TIME_BUCKETS, type TimeBucket } from "@/db/schema";
 import {
-  TIME_BUCKETS,
-  TIME_BUCKET_META,
-  type TimeBucket,
-} from "@/db/schema";
+  formatLocalizedAge,
+  getDictionary,
+  LOCALE_STORAGE_KEY,
+  LOCATION_STORAGE_KEY,
+  type SavedLocation,
+} from "@/lib/i18n";
 import type {
   ChildProfileView,
+  Locale,
   RecommendationItem,
   RecommendationResponse,
 } from "@/lib/types";
@@ -24,35 +29,71 @@ import { ActivityCard } from "./activity-card";
 import { ContextStrip, type GpsStatus } from "./context-strip";
 import { FeedbackDrawer } from "./feedback-drawer";
 import { HistoryView } from "./history-view";
+import { LocationModal } from "./location-modal";
 import { ProfileView } from "./profile-view";
 import { RefineBar } from "./refine-bar";
 
 type ActiveTab = "ideas" | "history" | "profile";
 
-interface Coords {
-  lat: number;
-  lng: number;
-}
-
 export interface LittleHoursAppProps {
   initialChild: ChildProfileView | null;
+}
+
+function readStoredLocale(): Locale {
+  if (typeof window === "undefined") return "en";
+  try {
+    const saved = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (saved === "ko" || saved === "en") return saved;
+    if (window.navigator.language?.toLowerCase().startsWith("ko")) return "ko";
+  } catch {
+    // ignore storage errors
+  }
+  return "en";
+}
+
+function readStoredLocation(): SavedLocation | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(LOCATION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedLocation>;
+    if (
+      typeof parsed.lat === "number" &&
+      typeof parsed.lng === "number" &&
+      typeof parsed.label === "string" &&
+      (parsed.mode === "gps" || parsed.mode === "manual")
+    ) {
+      return {
+        lat: parsed.lat,
+        lng: parsed.lng,
+        label: parsed.label,
+        mode: parsed.mode,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
 }
 
 export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
   const [activeTab, setActiveTab] = useState<ActiveTab>("ideas");
   const [activeBucket, setActiveBucket] = useState<TimeBucket>("quick");
+  const [locale, setLocale] = useState<Locale>("en");
 
   const [child, setChild] = useState<ChildProfileView | null>(initialChild);
   const [data, setData] = useState<RecommendationResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [refining, setRefining] = useState<boolean>(false);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
   const [refineInput, setRefineInput] = useState<string>("");
   const [activePrompt, setActivePrompt] = useState<string | null>(null);
 
-  const [coords, setCoords] = useState<Coords | null>(null);
+  const [savedLocation, setSavedLocation] = useState<SavedLocation | null>(null);
   const [gpsStatus, setGpsStatus] = useState<GpsStatus>("idle");
+  const [locationModalOpen, setLocationModalOpen] = useState<boolean>(false);
 
   const [feedbackItem, setFeedbackItem] = useState<RecommendationItem | null>(
     null
@@ -62,6 +103,30 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
 
   const activeRequestRef = useRef<AbortController | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshNonceRef = useRef<number>(0);
+  const dataRef = useRef<RecommendationResponse | null>(null);
+  const localeRef = useRef<Locale>(locale);
+  const savedLocationRef = useRef<SavedLocation | null>(savedLocation);
+  const activePromptRef = useRef<string | null>(activePrompt);
+  const childRef = useRef<ChildProfileView | null>(child);
+
+  useEffect(() => {
+    dataRef.current = data;
+  }, [data]);
+  useEffect(() => {
+    localeRef.current = locale;
+  }, [locale]);
+  useEffect(() => {
+    savedLocationRef.current = savedLocation;
+  }, [savedLocation]);
+  useEffect(() => {
+    activePromptRef.current = activePrompt;
+  }, [activePrompt]);
+  useEffect(() => {
+    childRef.current = child;
+  }, [child]);
+
+  const dict = getDictionary(locale);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -73,11 +138,27 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
     }, 4000);
   }, []);
 
+  const persistLocation = useCallback((next: SavedLocation | null) => {
+    setSavedLocation(next);
+    savedLocationRef.current = next;
+    try {
+      if (next) {
+        window.localStorage.setItem(LOCATION_STORAGE_KEY, JSON.stringify(next));
+      } else {
+        window.localStorage.removeItem(LOCATION_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
   const fetchRecommendations = useCallback(
     async (opts?: {
-      coordsOverride?: Coords | null;
+      locationOverride?: SavedLocation | null;
       promptOverride?: string | null;
+      localeOverride?: Locale;
       isRefinement?: boolean;
+      isRefreshShuffle?: boolean;
       childIdOverride?: number;
     }) => {
       activeRequestRef.current?.abort();
@@ -85,18 +166,40 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
       activeRequestRef.current = controller;
 
       const useRefine = opts?.isRefinement ?? false;
+      const isShuffle = opts?.isRefreshShuffle ?? false;
+
       if (useRefine) {
         setRefining(true);
+      } else if (isShuffle) {
+        setRefreshing(true);
       } else {
         setLoading(true);
       }
       setError(null);
 
-      const targetCoords =
-        opts && "coordsOverride" in opts ? opts.coordsOverride : coords;
+      const targetLoc =
+        opts && "locationOverride" in opts
+          ? opts.locationOverride
+          : savedLocationRef.current;
       const targetPrompt =
-        opts && "promptOverride" in opts ? opts.promptOverride : activePrompt;
-      const targetChildId = opts?.childIdOverride ?? child?.id;
+        opts && "promptOverride" in opts
+          ? opts.promptOverride
+          : activePromptRef.current;
+      const targetLocale = opts?.localeOverride ?? localeRef.current;
+      const targetChildId = opts?.childIdOverride ?? childRef.current?.id;
+
+      let excludeIds: string[] | undefined;
+      let refreshNonce: number | undefined;
+      if (isShuffle) {
+        refreshNonceRef.current += 1;
+        refreshNonce = refreshNonceRef.current;
+        const currentBuckets = dataRef.current?.buckets;
+        if (currentBuckets) {
+          excludeIds = TIME_BUCKETS.flatMap((b) =>
+            (currentBuckets[b] ?? []).map((item) => item.id)
+          );
+        }
+      }
 
       try {
         const endpoint =
@@ -104,18 +207,29 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
             ? "/api/recommendations/refine"
             : "/api/recommendations";
 
-        const payload: Record<string, unknown> = {};
+        const payload: Record<string, unknown> = {
+          locale: targetLocale,
+        };
         if (targetChildId) payload.childId = targetChildId;
-        if (targetCoords) {
-          payload.lat = targetCoords.lat;
-          payload.lng = targetCoords.lng;
-          payload.city = "Nearby";
+        if (targetLoc) {
+          payload.lat = targetLoc.lat;
+          payload.lng = targetLoc.lng;
+          // Only pass city for explicit manual locations; for GPS let backend reverse-geocode
+          if (targetLoc.mode === "manual" && targetLoc.label) {
+            payload.city = targetLoc.label;
+          }
         }
         if (targetPrompt && targetPrompt.trim().length > 0) {
           payload.refinementPrompt = targetPrompt.trim();
         }
-        if (useRefine && data?.sessionId) {
-          payload.sessionId = data.sessionId;
+        if (useRefine && dataRef.current?.sessionId) {
+          payload.sessionId = dataRef.current.sessionId;
+        }
+        if (excludeIds && excludeIds.length > 0) {
+          payload.excludeIds = excludeIds;
+        }
+        if (refreshNonce !== undefined) {
+          payload.refreshNonce = refreshNonce;
         }
 
         const response = await fetch(endpoint, {
@@ -136,6 +250,10 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
         setData(result);
         setChild(result.child);
         setActivePrompt(result.refinementPrompt);
+
+        if (isShuffle) {
+          showToast(getDictionary(targetLocale).toastRefreshed);
+        }
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
         setError(
@@ -147,34 +265,41 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
         if (!controller.signal.aborted) {
           setLoading(false);
           setRefining(false);
+          setRefreshing(false);
         }
       }
     },
-    [activePrompt, child, coords, data]
+    [showToast]
   );
 
   const requestGps = useCallback(
     (silent = false) => {
       if (typeof navigator === "undefined" || !("geolocation" in navigator)) {
         setGpsStatus("unavailable");
+        if (!silent) {
+          showToast(getDictionary(localeRef.current).toastGpsUnavailable);
+        }
         return;
       }
 
       setGpsStatus("locating");
       navigator.geolocation.getCurrentPosition(
         (position) => {
-          const nextCoords = {
+          const nextLoc: SavedLocation = {
             lat: Number(position.coords.latitude.toFixed(4)),
             lng: Number(position.coords.longitude.toFixed(4)),
+            label: "",
+            mode: "gps",
           };
-          setCoords(nextCoords);
+          persistLocation(nextLoc);
           setGpsStatus("granted");
-          void fetchRecommendations({ coordsOverride: nextCoords });
+          setLocationModalOpen(false);
+          void fetchRecommendations({ locationOverride: nextLoc });
         },
         () => {
           setGpsStatus("denied");
           if (!silent) {
-            showToast("Location unavailable — using default area instead.");
+            showToast(getDictionary(localeRef.current).toastGpsUnavailable);
           }
         },
         {
@@ -184,16 +309,39 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
         }
       );
     },
-    [fetchRecommendations, showToast]
+    [fetchRecommendations, persistLocation, showToast]
   );
 
-  // Instant load on open, plus silent GPS check
+  // Instant load on open: restore stored locale & location, fetch immediately, and check GPS if no manual city saved
   const didInitRef = useRef(false);
   useEffect(() => {
     if (didInitRef.current) return;
     didInitRef.current = true;
-    void fetchRecommendations({ coordsOverride: null, promptOverride: null });
-    requestGps(true);
+
+    const initialLocale = readStoredLocale();
+    const storedLoc = readStoredLocation();
+    localeRef.current = initialLocale;
+    savedLocationRef.current = storedLoc;
+
+    void Promise.resolve().then(() => {
+      if (initialLocale !== "en") {
+        setLocale(initialLocale);
+      }
+      if (storedLoc) {
+        setSavedLocation(storedLoc);
+        if (storedLoc.mode === "gps") {
+          setGpsStatus("granted");
+        }
+      }
+      void fetchRecommendations({
+        locationOverride: storedLoc,
+        promptOverride: null,
+        localeOverride: initialLocale,
+      });
+      if (!storedLoc || storedLoc.mode === "gps") {
+        requestGps(true);
+      }
+    });
   }, [fetchRecommendations, requestGps]);
 
   useEffect(() => {
@@ -203,6 +351,40 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
     };
   }, []);
 
+  const handleLocaleToggle = (nextLocale: Locale) => {
+    if (nextLocale === locale) return;
+    setLocale(nextLocale);
+    localeRef.current = nextLocale;
+    try {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, nextLocale);
+    } catch {
+      // ignore storage errors
+    }
+    void fetchRecommendations({ localeOverride: nextLocale });
+  };
+
+  const handleManualLocationSelect = (loc: {
+    lat: number;
+    lng: number;
+    label: string;
+  }) => {
+    const nextLoc: SavedLocation = {
+      lat: loc.lat,
+      lng: loc.lng,
+      label: loc.label,
+      mode: "manual",
+    };
+    persistLocation(nextLoc);
+    setGpsStatus("idle");
+    setLocationModalOpen(false);
+    showToast(dict.toastLocationUpdated(loc.label));
+    void fetchRecommendations({ locationOverride: nextLoc });
+  };
+
+  const handleRefreshShuffle = () => {
+    void fetchRecommendations({ isRefreshShuffle: true });
+  };
+
   const handleRefineSubmit = (prompt: string) => {
     const trimmed = prompt.trim();
     if (!trimmed) {
@@ -211,6 +393,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
     }
     setRefineInput(trimmed);
     setActivePrompt(trimmed);
+    activePromptRef.current = trimmed;
     void fetchRecommendations({
       promptOverride: trimmed,
       isRefinement: true,
@@ -220,6 +403,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
   const handleRefineClear = () => {
     setRefineInput("");
     setActivePrompt(null);
+    activePromptRef.current = null;
     void fetchRecommendations({
       promptOverride: null,
       isRefinement: false,
@@ -233,26 +417,29 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
   }) => {
     setFeedbackItem(null);
     setHistoryRefreshKey((k) => k + 1);
-    showToast(`Saved ${result.rating}/5 for "${result.title}" — learning updated.`);
-    // Refresh recommendations in background so the completed activity is marked recent
+    showToast(dict.toastSavedFeedback(result.rating, result.title));
     void fetchRecommendations();
   };
 
   const handleProfileUpdated = (updatedChild: ChildProfileView) => {
     setChild(updatedChild);
-    showToast(`Updated profile for ${updatedChild.name} (${updatedChild.ageLabel}).`);
+    childRef.current = updatedChild;
+    const ageLabel = formatLocalizedAge(updatedChild.ageMonths, locale);
+    showToast(dict.toastUpdatedProfile(updatedChild.name, ageLabel));
     void fetchRecommendations({ childIdOverride: updatedChild.id });
   };
 
   const activeItems = data?.buckets[activeBucket] ?? [];
   const childAgeMonths = child?.ageMonths ?? data?.child.ageMonths ?? 22;
+  const isGeminiActive = Boolean(data?.provider?.startsWith("gemini"));
+  const isBusy = loading || refining || refreshing;
 
   return (
     <div className="min-h-dvh bg-linen text-ink safe-top">
       <div className="mx-auto flex min-h-dvh w-full max-w-md flex-col px-4 pb-28 pt-4 sm:px-5">
-        {/* Compact Header */}
-        <header className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+        {/* Compact Header with EN | 한국어 Toggle & Refresh */}
+        <header className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2.5">
             <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-2xl border border-warm-border bg-card shadow-[0_1px_3px_rgba(42,33,27,0.06)]">
               <Image
                 src="/icons/icon-192.png"
@@ -263,45 +450,110 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
                 priority
               />
             </div>
-            <div>
+            <div className="min-w-0">
               <h1 className="font-display text-xl font-semibold leading-tight tracking-tight text-ink">
                 LittleHours
               </h1>
-              <p className="text-[11px] font-medium text-muted">
-                Zero-screen ideas for right now
+              <p className="truncate text-[11px] font-medium text-muted">
+                {dict.appSubtitle}
               </p>
             </div>
           </div>
 
-          {activeTab === "ideas" && (
-            <button
-              type="button"
-              onClick={() => void fetchRecommendations()}
-              disabled={loading || refining}
-              aria-label="Refresh recommendations"
-              className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-2xl border border-warm-border bg-card text-muted shadow-[0_1px_2px_rgba(42,33,27,0.04)] transition-colors hover:bg-sand hover:text-ink disabled:opacity-50"
+          <div className="flex shrink-0 items-center gap-1.5">
+            {/* Bilingual EN | 한국어 Toggle */}
+            <div
+              role="group"
+              aria-label="Language selector"
+              className="inline-flex rounded-xl border border-warm-border bg-sand/80 p-0.5 text-[11px] font-semibold"
             >
-              <RefreshCw
-                className={`h-4 w-4 ${loading || refining ? "animate-spin" : ""}`}
-                aria-hidden="true"
-              />
-            </button>
-          )}
+              <button
+                type="button"
+                onClick={() => handleLocaleToggle("en")}
+                aria-pressed={locale === "en"}
+                className={`cursor-pointer rounded-lg px-2 py-1 transition-colors ${
+                  locale === "en"
+                    ? "bg-card text-ink shadow-xs"
+                    : "text-muted hover:text-ink"
+                }`}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                onClick={() => handleLocaleToggle("ko")}
+                aria-pressed={locale === "ko"}
+                className={`cursor-pointer rounded-lg px-2 py-1 transition-colors ${
+                  locale === "ko"
+                    ? "bg-card text-ink shadow-xs"
+                    : "text-muted hover:text-ink"
+                }`}
+              >
+                한국어
+              </button>
+            </div>
+
+            {activeTab === "ideas" && (
+              <button
+                type="button"
+                onClick={handleRefreshShuffle}
+                disabled={isBusy}
+                aria-label={dict.refreshAria}
+                title={dict.refreshAria}
+                className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border border-warm-border bg-card text-muted shadow-[0_1px_2px_rgba(42,33,27,0.04)] transition-colors hover:bg-sand hover:text-ink disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 ${isBusy ? "animate-spin" : ""}`}
+                  aria-hidden="true"
+                />
+              </button>
+            )}
+          </div>
         </header>
 
         {/* Live Context Strip */}
         <div className="mt-4">
           <ContextStrip
+            locale={locale}
             child={child}
             weather={data?.context.weather ?? null}
+            timeOfDay={data?.context.timeOfDay ?? null}
             timeOfDayLabel={data?.context.timeOfDayLabel ?? null}
-            locationLabel={data?.context.locationLabel ?? null}
+            locationLabel={
+              data?.context.locationLabel ?? savedLocation?.label ?? null
+            }
             gpsStatus={gpsStatus}
-            onRequestGps={() => requestGps(false)}
+            onOpenLocation={() => setLocationModalOpen(true)}
             onOpenProfile={() => setActiveTab("profile")}
             loading={loading && !data}
           />
         </div>
+
+        {/* Provider Status Pill (Gemini AI vs Local Ranker) */}
+        {data && activeTab === "ideas" && (
+          <div className="mt-2 flex items-center justify-between px-1 text-[11px] text-muted">
+            <button
+              type="button"
+              onClick={() => setActiveTab("profile")}
+              className="inline-flex cursor-pointer items-center gap-1.5 font-medium transition-colors hover:text-ink"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  isGeminiActive ? "bg-sage" : "bg-amber"
+                }`}
+                aria-hidden="true"
+              />
+              <span>
+                {isGeminiActive ? dict.providerGemini : dict.providerLocal}
+              </span>
+            </button>
+            {!isGeminiActive && (
+              <span className="truncate pl-2 text-[10px] text-muted/85">
+                {dict.providerFallbackHint}
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Toast Banner */}
         {toast && (
@@ -310,17 +562,21 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
             aria-live="polite"
             className="mt-3 flex items-center gap-2 rounded-2xl border border-sage/30 bg-sage/12 px-3.5 py-2.5 text-xs font-medium text-ink"
           >
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-sage" aria-hidden="true" />
+            <CheckCircle2
+              className="h-4 w-4 shrink-0 text-sage"
+              aria-hidden="true"
+            />
             <span>{toast}</span>
           </div>
         )}
 
         {/* Main Content */}
-        <main className="mt-4 flex flex-1 flex-col">
+        <main className="mt-3.5 flex flex-1 flex-col">
           {activeTab === "ideas" && (
             <div className="flex flex-col gap-4">
               {/* Real-Time Free-Text Polish Bar */}
               <RefineBar
+                locale={locale}
                 value={refineInput}
                 onChange={setRefineInput}
                 onSubmit={handleRefineSubmit}
@@ -333,7 +589,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
               <nav aria-label="Activity duration">
                 <div className="grid grid-cols-2 gap-2">
                   {TIME_BUCKETS.map((bucketId) => {
-                    const meta = TIME_BUCKET_META[bucketId];
+                    const meta = dict.timeBuckets[bucketId];
                     const isSelected = activeBucket === bucketId;
                     const count = data?.buckets[bucketId]?.length ?? 0;
 
@@ -359,7 +615,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
                               : "mt-0.5 text-[11px] text-muted"
                           }
                         >
-                          {meta.durationRange}
+                          {meta.duration}
                           {data ? ` · ${count}` : ""}
                         </span>
                       </button>
@@ -377,14 +633,14 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
                       aria-hidden="true"
                     />
                     <div className="flex-1">
-                      <p className="font-semibold">Couldn&apos;t refresh ideas</p>
+                      <p className="font-semibold">{dict.errorTitle}</p>
                       <p className="mt-0.5 text-xs text-muted">{error}</p>
                       <button
                         type="button"
                         onClick={() => void fetchRecommendations()}
                         className="mt-2.5 inline-flex min-h-9 cursor-pointer items-center rounded-xl bg-terracotta px-3.5 py-1.5 text-xs font-semibold text-white"
                       >
-                        Try again
+                        {dict.tryAgain}
                       </button>
                     </div>
                   </div>
@@ -411,19 +667,18 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
               {/* Recommendation Cards */}
               {data && (
                 <section
-                  aria-label={`${TIME_BUCKET_META[activeBucket].label} recommendations`}
+                  aria-label={`${dict.timeBuckets[activeBucket].label} recommendations`}
                   className={`flex flex-col gap-3 transition-opacity ${
-                    refining ? "opacity-60" : "opacity-100"
+                    refining || refreshing ? "opacity-60" : "opacity-100"
                   }`}
                 >
                   {activeItems.length === 0 ? (
                     <div className="rounded-3xl border border-warm-border bg-card p-6 text-center">
                       <p className="font-display text-lg font-semibold text-ink">
-                        No matches in this bucket
+                        {dict.emptyBucketTitle}
                       </p>
                       <p className="mt-1 text-xs text-muted">
-                        Try clearing your refinement filter or switching to
-                        another time bucket.
+                        {dict.emptyBucketBody}
                       </p>
                       {activePrompt && (
                         <button
@@ -431,19 +686,42 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
                           onClick={handleRefineClear}
                           className="mt-3 inline-flex min-h-10 cursor-pointer items-center rounded-xl bg-terracotta px-4 py-2 text-xs font-semibold text-white"
                         >
-                          Reset refinement
+                          {dict.refine.reset}
                         </button>
                       )}
                     </div>
                   ) : (
-                    activeItems.map((item) => (
-                      <ActivityCard
-                        key={item.id}
-                        item={item}
-                        childAgeMonths={childAgeMonths}
-                        onSelectForFeedback={setFeedbackItem}
-                      />
-                    ))
+                    <>
+                      {activeItems.map((item) => (
+                        <ActivityCard
+                          key={item.id}
+                          locale={locale}
+                          item={item}
+                          childAgeMonths={childAgeMonths}
+                          onSelectForFeedback={setFeedbackItem}
+                        />
+                      ))}
+
+                      {/* Dedicated Refresh / Shuffle Fresh Ideas CTA */}
+                      <button
+                        type="button"
+                        onClick={handleRefreshShuffle}
+                        disabled={isBusy}
+                        className="mt-1 flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-2xl border border-warm-border bg-sand/80 px-4 py-3 text-sm font-semibold text-ink transition-colors hover:bg-sand disabled:opacity-60"
+                      >
+                        <Shuffle
+                          className={`h-4 w-4 text-terracotta ${
+                            refreshing ? "animate-spin" : ""
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {refreshing
+                            ? dict.freshIdeasLoading
+                            : dict.freshIdeasBtn}
+                        </span>
+                      </button>
+                    </>
                   )}
                 </section>
               )}
@@ -451,11 +729,16 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
           )}
 
           {activeTab === "history" && (
-            <HistoryView refreshKey={historyRefreshKey} />
+            <HistoryView locale={locale} refreshKey={historyRefreshKey} />
           )}
 
           {activeTab === "profile" && (
-            <ProfileView onProfileUpdated={handleProfileUpdated} />
+            <ProfileView
+              locale={locale}
+              provider={data?.provider ?? null}
+              providerNote={data?.providerNote ?? null}
+              onProfileUpdated={handleProfileUpdated}
+            />
           )}
         </main>
       </div>
@@ -477,7 +760,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
             }`}
           >
             <Sparkles className="h-5 w-5" aria-hidden="true" />
-            <span>Ideas</span>
+            <span>{dict.navIdeas}</span>
           </button>
 
           <button
@@ -491,7 +774,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
             }`}
           >
             <Clock3 className="h-5 w-5" aria-hidden="true" />
-            <span>History</span>
+            <span>{dict.navHistory}</span>
           </button>
 
           <button
@@ -505,14 +788,29 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
             }`}
           >
             <UserRound className="h-5 w-5" aria-hidden="true" />
-            <span>Profile</span>
+            <span>{dict.navProfile}</span>
           </button>
         </div>
       </nav>
 
+      {/* Location Picker Modal (GPS + Manual City Search) */}
+      <LocationModal
+        key={locationModalOpen ? "loc-open" : "loc-closed"}
+        open={locationModalOpen}
+        locale={locale}
+        currentLabel={
+          data?.context.locationLabel ?? savedLocation?.label ?? null
+        }
+        gpsStatus={gpsStatus}
+        onClose={() => setLocationModalOpen(false)}
+        onUseGps={() => requestGps(false)}
+        onSelectLocation={handleManualLocationSelect}
+      />
+
       {/* 5-Point Red -> Green Feedback Bottom Sheet */}
       <FeedbackDrawer
         key={feedbackItem?.id ?? "closed"}
+        locale={locale}
         item={feedbackItem}
         sessionId={data?.sessionId ?? null}
         childId={child?.id ?? null}

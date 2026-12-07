@@ -7,17 +7,20 @@ import {
   Calendar,
   Check,
   Download,
-  MoreVertical,
-  PlusSquare,
   RefreshCw,
   Share,
   Smartphone,
+  Sparkles,
 } from "lucide-react";
-import { calculateAgeInMonths, formatAgeLabel } from "@/lib/age";
-import type { ChildProfileView } from "@/lib/types";
+import { calculateAgeInMonths } from "@/lib/age";
+import { formatLocalizedAge, getDictionary } from "@/lib/i18n";
+import type { ChildProfileView, Locale } from "@/lib/types";
 
 export interface ProfileViewProps {
   onProfileUpdated?: (child: ChildProfileView) => void;
+  locale?: Locale;
+  provider?: string | null;
+  providerNote?: string | null;
 }
 
 interface ProfileApiResponse {
@@ -74,7 +77,15 @@ function ProfileSkeleton() {
   );
 }
 
-export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
+export function ProfileView({
+  onProfileUpdated,
+  locale = "en",
+  provider = null,
+  providerNote = null,
+}: ProfileViewProps) {
+  const dict = getDictionary(locale);
+  const isGemini = Boolean(provider?.startsWith("gemini"));
+
   const [childId, setChildId] = useState<number | undefined>(undefined);
   const [name, setName] = useState<string>("");
   const [birthdate, setBirthdate] = useState<string>("");
@@ -105,7 +116,12 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
           const body = (await res.json().catch(() => null)) as {
             error?: string;
           } | null;
-          throw new Error(body?.error || "Could not load child profile.");
+          throw new Error(
+            body?.error ||
+              (locale === "ko"
+                ? "아이 프로필을 불러오지 못했어요."
+                : "Could not load child profile.")
+          );
         }
 
         const data = (await res.json()) as ProfileApiResponse;
@@ -121,7 +137,9 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
         setLoadError(
           err instanceof Error
             ? err.message
-            : "Something went wrong loading the profile."
+            : locale === "ko"
+              ? "프로필을 불러오는 중 오류가 발생했어요."
+              : "Something went wrong loading the profile."
         );
       } finally {
         if (!controller.signal.aborted) {
@@ -132,7 +150,7 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
 
     void fetchProfile();
     return () => controller.abort();
-  }, [retryCount]);
+  }, [retryCount, locale]);
 
   function handleRetry() {
     setLoading(true);
@@ -154,11 +172,14 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
     }
     try {
       const months = calculateAgeInMonths(birthdate);
-      return { valid: true as const, label: formatAgeLabel(months) };
+      return {
+        valid: true as const,
+        label: formatLocalizedAge(months, locale),
+      };
     } catch {
       return { valid: false as const, label: null };
     }
-  }, [birthdate]);
+  }, [birthdate, locale]);
 
   const maxBirthdate = useMemo(() => getTodayIsoDate(), []);
 
@@ -169,12 +190,20 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
 
     const trimmedName = name.trim();
     if (!trimmedName) {
-      setSaveError("Please enter your child's name.");
+      setSaveError(
+        locale === "ko"
+          ? "아이 이름을 입력해주세요."
+          : "Please enter your child's name."
+      );
       return;
     }
 
     if (!computedAge.valid) {
-      setSaveError("Please choose a valid birthdate (YYYY-MM-DD).");
+      setSaveError(
+        locale === "ko"
+          ? "올바른 생년월일(YYYY-MM-DD)을 선택해주세요."
+          : "Please choose a valid birthdate (YYYY-MM-DD)."
+      );
       return;
     }
 
@@ -195,7 +224,12 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
         const body = (await res.json().catch(() => null)) as {
           error?: string;
         } | null;
-        throw new Error(body?.error || "Could not save profile changes.");
+        throw new Error(
+          body?.error ||
+            (locale === "ko"
+              ? "프로필 변경사항을 저장하지 못했어요."
+              : "Could not save profile changes.")
+        );
       }
 
       const data = (await res.json()) as PatchProfileResponse;
@@ -215,7 +249,11 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
       onProfileUpdated?.(data.child);
     } catch (err) {
       setSaveError(
-        err instanceof Error ? err.message : "Failed to save profile."
+        err instanceof Error
+          ? err.message
+          : locale === "ko"
+            ? "프로필 저장에 실패했어요."
+            : "Failed to save profile."
       );
     } finally {
       setSaving(false);
@@ -236,7 +274,9 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
           <AlertCircle className="h-6 w-6" aria-hidden="true" />
         </div>
         <h2 className="mt-3 font-display text-lg font-semibold text-ink">
-          Couldn&apos;t load profile
+          {locale === "ko"
+            ? "프로필을 불러오지 못했어요"
+            : "Couldn't load profile"}
         </h2>
         <p className="mt-1.5 text-sm leading-relaxed text-muted">{loadError}</p>
         <button
@@ -245,7 +285,7 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
           className="mt-4 inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl bg-terracotta px-5 py-2.5 text-sm font-semibold text-white transition active:scale-[0.98] hover:bg-terracotta-deep"
         >
           <RefreshCw className="h-4 w-4" aria-hidden="true" />
-          Try Again
+          {dict.profile.retry}
         </button>
       </div>
     );
@@ -267,11 +307,9 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
               id="child-profile-heading"
               className="font-display text-lg font-semibold leading-tight text-ink"
             >
-              Child Profile
+              {dict.profile.title}
             </h2>
-            <p className="text-xs text-muted">
-              Used to match developmental stage &amp; interests
-            </p>
+            <p className="text-xs text-muted">{dict.profile.subtitle}</p>
           </div>
         </div>
 
@@ -282,7 +320,7 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
               htmlFor="child-name"
               className="mb-1.5 block text-sm font-semibold text-ink"
             >
-              Name
+              {dict.profile.nameLabel}
             </label>
             <input
               id="child-name"
@@ -295,7 +333,7 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
               maxLength={80}
               required
               autoComplete="off"
-              placeholder="e.g., Leo"
+              placeholder={locale === "ko" ? "예: 서준" : "e.g., Leo"}
               className="min-h-12 w-full rounded-2xl border border-warm-border bg-linen px-4 py-3 text-base text-ink placeholder:text-muted/70 transition focus:border-terracotta focus:bg-card focus:outline-none focus:ring-2 focus:ring-terracotta/20"
             />
           </div>
@@ -308,7 +346,7 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
                 className="flex items-center gap-1.5 text-sm font-semibold text-ink"
               >
                 <Calendar className="h-4 w-4 text-muted" aria-hidden="true" />
-                Birthdate
+                {dict.profile.birthdateLabel}
               </label>
 
               {computedAge.valid && computedAge.label ? (
@@ -320,7 +358,7 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
                 </span>
               ) : birthdate ? (
                 <span className="inline-flex items-center rounded-full bg-terracotta/12 px-2.5 py-0.5 text-xs font-medium text-terracotta">
-                  Invalid date
+                  {locale === "ko" ? "날짜 확인 필요" : "Invalid date"}
                 </span>
               ) : null}
             </div>
@@ -347,7 +385,7 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
               htmlFor="child-notes"
               className="mb-1.5 block text-sm font-semibold text-ink"
             >
-              Notes &amp; Interests
+              {dict.profile.notesLabel}
             </label>
             <textarea
               id="child-notes"
@@ -358,7 +396,7 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
                 setNotes(e.target.value);
                 setSavedNotice(false);
               }}
-              placeholder="e.g., Loves water, trucks, and climbing; naps around 12:30pm"
+              placeholder={dict.profile.notesPlaceholder}
               className="w-full resize-none rounded-2xl border border-warm-border bg-linen px-4 py-3 text-base leading-relaxed text-ink placeholder:text-muted/70 transition focus:border-terracotta focus:bg-card focus:outline-none focus:ring-2 focus:ring-terracotta/20"
             />
             <p className="mt-1 text-right text-xs text-muted">
@@ -389,10 +427,10 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
                     className="h-4.5 w-4.5 animate-spin"
                     aria-hidden="true"
                   />
-                  Saving…
+                  {dict.profile.saving}
                 </>
               ) : (
-                "Save Profile"
+                dict.profile.save
               )}
             </button>
 
@@ -403,11 +441,61 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
                 className="inline-flex items-center gap-1.5 rounded-2xl bg-sage/14 px-3.5 py-2.5 text-sm font-semibold text-sage"
               >
                 <Check className="h-4 w-4" aria-hidden="true" />
-                Saved!
+                {dict.profile.saved}
               </span>
             )}
           </div>
         </form>
+      </section>
+
+      {/* AI Ranking Engine Status Card */}
+      <section
+        aria-labelledby="ai-engine-status-heading"
+        className="rounded-3xl border border-warm-border bg-card p-5 shadow-xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-3">
+            <div
+              className={
+                isGemini
+                  ? "flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-sage/14 text-sage"
+                  : "flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-amber/15 text-amber-deep"
+              }
+            >
+              <Sparkles className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <h2
+              id="ai-engine-status-heading"
+              className="font-display text-base font-semibold leading-tight text-ink"
+            >
+              {dict.profile.aiStatusTitle}
+            </h2>
+          </div>
+
+          <span
+            className={
+              isGemini
+                ? "inline-flex items-center gap-1.5 rounded-full bg-sage/14 px-3 py-1 text-xs font-semibold text-sage"
+                : "inline-flex items-center gap-1.5 rounded-full bg-amber/15 px-3 py-1 text-xs font-semibold text-amber-deep"
+            }
+          >
+            <span
+              className={
+                isGemini
+                  ? "h-1.5 w-1.5 rounded-full bg-sage"
+                  : "h-1.5 w-1.5 rounded-full bg-amber-deep"
+              }
+              aria-hidden="true"
+            />
+            {isGemini ? dict.providerGemini : dict.providerLocal}
+          </span>
+        </div>
+
+        <p className="mt-3 text-sm leading-relaxed text-muted">
+          {isGemini
+            ? dict.profile.aiStatusGemini
+            : providerNote || dict.profile.aiStatusLocal}
+        </p>
       </section>
 
       {/* Install as App (PWA) Helper Card */}
@@ -424,68 +512,35 @@ export function ProfileView({ onProfileUpdated }: ProfileViewProps) {
               id="install-pwa-heading"
               className="font-display text-base font-semibold leading-tight text-ink"
             >
-              Install as App
+              {dict.profile.installTitle}
             </h2>
             <p className="text-xs text-muted">
-              Keep LittleHours one tap away on your home screen
+              {locale === "ko"
+                ? "홈 화면에 추가해 앱처럼 바로 열어보세요"
+                : "Keep LittleHours one tap away on your home screen"}
             </p>
           </div>
         </div>
 
         <div className="mt-4 grid gap-3 sm:grid-cols-2">
-          <div className="rounded-2xl border border-warm-border bg-card p-3.5">
-            <p className="text-xs font-bold tracking-wide text-terracotta uppercase">
-              iOS Safari
+          <div className="flex items-start gap-2.5 rounded-2xl border border-warm-border bg-card p-3.5">
+            <Share
+              className="mt-0.5 h-4 w-4 shrink-0 text-terracotta"
+              aria-hidden="true"
+            />
+            <p className="text-sm leading-snug text-ink/90">
+              {dict.profile.installIos}
             </p>
-            <ol className="mt-2 space-y-1.5 text-sm leading-snug text-ink/90">
-              <li className="flex items-center gap-2">
-                <Share
-                  className="h-4 w-4 shrink-0 text-muted"
-                  aria-hidden="true"
-                />
-                <span>
-                  Tap <strong className="font-semibold">Share</strong> in the
-                  bottom bar
-                </span>
-              </li>
-              <li className="flex items-center gap-2">
-                <PlusSquare
-                  className="h-4 w-4 shrink-0 text-muted"
-                  aria-hidden="true"
-                />
-                <span>
-                  Choose{" "}
-                  <strong className="font-semibold">Add to Home Screen</strong>
-                </span>
-              </li>
-            </ol>
           </div>
 
-          <div className="rounded-2xl border border-warm-border bg-card p-3.5">
-            <p className="text-xs font-bold tracking-wide text-sage uppercase">
-              Android Chrome
+          <div className="flex items-start gap-2.5 rounded-2xl border border-warm-border bg-card p-3.5">
+            <Download
+              className="mt-0.5 h-4 w-4 shrink-0 text-sage"
+              aria-hidden="true"
+            />
+            <p className="text-sm leading-snug text-ink/90">
+              {dict.profile.installAndroid}
             </p>
-            <ol className="mt-2 space-y-1.5 text-sm leading-snug text-ink/90">
-              <li className="flex items-center gap-2">
-                <MoreVertical
-                  className="h-4 w-4 shrink-0 text-muted"
-                  aria-hidden="true"
-                />
-                <span>
-                  Tap <strong className="font-semibold">Menu</strong> in the top
-                  corner
-                </span>
-              </li>
-              <li className="flex items-center gap-2">
-                <Download
-                  className="h-4 w-4 shrink-0 text-muted"
-                  aria-hidden="true"
-                />
-                <span>
-                  Tap <strong className="font-semibold">Install app</strong>
-                </span>
-              </li>
-            </ol>
           </div>
         </div>
       </section>

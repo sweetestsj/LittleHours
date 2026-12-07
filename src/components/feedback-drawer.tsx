@@ -2,10 +2,11 @@
 
 import { useEffect, useState } from "react";
 import { Loader2, X } from "lucide-react";
-import { TIME_BUCKET_META } from "@/db/schema";
-import type { RecommendationItem } from "@/lib/types";
+import { getDictionary } from "@/lib/i18n";
+import type { Locale, RecommendationItem } from "@/lib/types";
 
 export interface FeedbackDrawerProps {
+  locale?: Locale;
   item: RecommendationItem | null;
   sessionId: number | null;
   childId: number | null;
@@ -17,19 +18,13 @@ export interface FeedbackDrawerProps {
   }) => void;
 }
 
-interface RatingOption {
-  value: 1 | 2 | 3 | 4 | 5;
-  label: string;
-  bgClass: string;
-}
-
-const RATING_OPTIONS: readonly RatingOption[] = [
-  { value: 1, label: "Flop", bgClass: "bg-rate-1" },
-  { value: 2, label: "Meh", bgClass: "bg-rate-2" },
-  { value: 3, label: "Okay", bgClass: "bg-rate-3" },
-  { value: 4, label: "Hit", bgClass: "bg-rate-4" },
-  { value: 5, label: "Loved", bgClass: "bg-rate-5" },
-] as const;
+const RATING_BG_CLASSES: Record<number, string> = {
+  1: "bg-rate-1",
+  2: "bg-rate-2",
+  3: "bg-rate-3",
+  4: "bg-rate-4",
+  5: "bg-rate-5",
+};
 
 interface FeedbackApiResponse {
   entry?: {
@@ -44,6 +39,7 @@ interface FeedbackApiResponse {
 }
 
 export function FeedbackDrawer({
+  locale = "en",
   item,
   sessionId,
   childId,
@@ -54,6 +50,9 @@ export function FeedbackDrawer({
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const dict = getDictionary(locale);
+  const t = dict.feedback;
 
   useEffect(() => {
     if (!item) return;
@@ -78,10 +77,14 @@ export function FeedbackDrawer({
     return null;
   }
 
-  const bucketMeta = TIME_BUCKET_META[item.timeBucket];
+  const bucketDict = dict.timeBuckets[item.timeBucket];
 
   async function handleSubmit() {
-    if (!item || rating === null || submitting) return;
+    if (!item || submitting) return;
+    if (rating === null) {
+      setError(t.selectRatingError);
+      return;
+    }
 
     setSubmitting(true);
     setError(null);
@@ -113,9 +116,7 @@ export function FeedbackDrawer({
         .catch(() => ({}))) as FeedbackApiResponse;
 
       if (!response.ok) {
-        setError(
-          data.error || "Could not save your rating right now. Please try again."
-        );
+        setError(data.error || dict.errorTitle);
         setSubmitting(false);
         return;
       }
@@ -127,7 +128,7 @@ export function FeedbackDrawer({
         summaryText,
       });
     } catch {
-      setError("Network error while saving feedback. Please try again.");
+      setError(dict.errorTitle);
       setSubmitting(false);
     }
   }
@@ -155,7 +156,7 @@ export function FeedbackDrawer({
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <span className="inline-flex items-center rounded-full border border-warm-border bg-sand px-2.5 py-0.5 text-[11px] font-semibold text-ink/85">
-              {bucketMeta.label} · {bucketMeta.shortLabel}
+              {bucketDict.label} · {bucketDict.duration}
             </span>
             <h2
               id="feedback-drawer-title"
@@ -171,7 +172,7 @@ export function FeedbackDrawer({
               if (!submitting) onClose();
             }}
             disabled={submitting}
-            aria-label="Close feedback drawer"
+            aria-label={dict.locationModal.close}
             className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full bg-linen text-muted transition hover:bg-sand hover:text-ink active:scale-[0.96] disabled:opacity-50"
           >
             <X className="h-5 w-5" aria-hidden />
@@ -180,29 +181,31 @@ export function FeedbackDrawer({
 
         {/* 5-point Red -> Green rating selector */}
         <div className="mt-5">
-          <p className="mb-2.5 text-xs font-semibold uppercase tracking-wide text-muted">
-            How did it go?
+          <p className="text-xs font-semibold uppercase tracking-wide text-muted">
+            {t.title}
           </p>
+          <p className="mt-0.5 mb-2.5 text-xs text-muted/90">{t.prompt}</p>
           <div
             role="radiogroup"
-            aria-label="Activity rating from 1 Flop to 5 Loved"
+            aria-label={t.title}
             className="grid grid-cols-5 gap-2"
           >
-            {RATING_OPTIONS.map((option) => {
-              const isSelected = rating === option.value;
+            {t.scale.map((option) => {
+              const isSelected = rating === option.score;
               const hasSelection = rating !== null;
+              const bgClass = RATING_BG_CLASSES[option.score] ?? "bg-rate-3";
               return (
                 <button
-                  key={option.value}
+                  key={option.score}
                   type="button"
                   role="radio"
                   aria-checked={isSelected}
                   disabled={submitting}
                   onClick={() => {
-                    setRating(option.value);
+                    setRating(option.score);
                     if (error) setError(null);
                   }}
-                  className={`flex min-h-[68px] flex-col items-center justify-center rounded-2xl px-1 py-2.5 text-white transition ${option.bgClass} ${
+                  className={`flex min-h-[68px] flex-col items-center justify-center rounded-2xl px-1 py-2.5 text-white transition ${bgClass} ${
                     isSelected
                       ? "scale-[1.04] opacity-100 ring-2 ring-ink ring-offset-2 ring-offset-card shadow-md"
                       : hasSelection
@@ -211,7 +214,7 @@ export function FeedbackDrawer({
                   }`}
                 >
                   <span className="text-lg font-bold leading-none">
-                    {option.value}
+                    {option.score}
                   </span>
                   <span className="mt-1 text-[11px] font-semibold leading-tight">
                     {option.label}
@@ -228,7 +231,7 @@ export function FeedbackDrawer({
             htmlFor="feedback-note"
             className="mb-1.5 block text-xs font-semibold text-muted"
           >
-            Quick note (optional)
+            {t.noteLabel}
           </label>
           <textarea
             id="feedback-note"
@@ -237,7 +240,7 @@ export function FeedbackDrawer({
             maxLength={500}
             rows={3}
             disabled={submitting}
-            placeholder="Optional note: e.g. loved splashing for 20 min, got cold fast..."
+            placeholder={t.notePlaceholder}
             className="w-full resize-none rounded-2xl border border-warm-border bg-linen px-3.5 py-2.5 text-sm text-ink placeholder:text-muted/70 transition focus:border-terracotta/60 focus:bg-card focus:outline-none focus:ring-2 focus:ring-terracotta/15 disabled:opacity-60"
           />
           {note.length > 350 && (
@@ -268,10 +271,10 @@ export function FeedbackDrawer({
             {submitting ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                <span>Saving…</span>
+                <span>{t.submitting}</span>
               </>
             ) : (
-              <span>Save Feedback</span>
+              <span>{t.submit}</span>
             )}
           </button>
         </div>

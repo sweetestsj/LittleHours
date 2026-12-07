@@ -11,30 +11,20 @@ import {
   Zap,
 } from "lucide-react";
 import type { EnergyLevel } from "@/db/schema";
-import type { RecommendationItem } from "@/lib/types";
+import { getDictionary } from "@/lib/i18n";
+import type { Locale, RecommendationItem } from "@/lib/types";
 
 export interface ActivityCardProps {
+  locale?: Locale;
   item: RecommendationItem;
   childAgeMonths: number;
   onSelectForFeedback: (item: RecommendationItem) => void;
 }
 
-const ENERGY_META: Record<
-  EnergyLevel,
-  { label: string; badgeClass: string }
-> = {
-  calm: {
-    label: "Calm",
-    badgeClass: "bg-sage/12 text-sage border-sage/20",
-  },
-  moderate: {
-    label: "Moderate",
-    badgeClass: "bg-amber/12 text-amber-deep border-amber/25",
-  },
-  active: {
-    label: "Active",
-    badgeClass: "bg-terracotta/12 text-terracotta-deep border-terracotta/20",
-  },
+const ENERGY_BADGE_CLASSES: Record<EnergyLevel, string> = {
+  calm: "bg-sage/12 text-sage border-sage/20",
+  moderate: "bg-amber/12 text-amber-deep border-amber/25",
+  active: "bg-terracotta/12 text-terracotta-deep border-terracotta/20",
 };
 
 function formatTagLabel(tag: string): string {
@@ -42,16 +32,25 @@ function formatTagLabel(tag: string): string {
 }
 
 export function ActivityCard({
+  locale = "en",
   item,
   childAgeMonths,
   onSelectForFeedback,
 }: ActivityCardProps) {
   const [expanded, setExpanded] = useState(false);
+  const dict = getDictionary(locale);
+  const t = dict.card;
 
   const isPlace = item.sourceType === "place";
-  const energy = ENERGY_META[item.energyLevel];
+  const energyLabel =
+    item.energyLevel === "calm"
+      ? t.energyCalm
+      : item.energyLevel === "active"
+        ? t.energyActive
+        : t.energyModerate;
+  const energyBadgeClass = ENERGY_BADGE_CLASSES[item.energyLevel];
   const prepLabel =
-    item.prepMinutes === 0 ? "Zero prep" : `${item.prepMinutes}m prep`;
+    item.prepMinutes === 0 ? t.zeroPrep : t.prepMin(item.prepMinutes);
 
   const hasDetails =
     item.materials.length > 0 ||
@@ -62,19 +61,19 @@ export function ActivityCard({
     if (!isPlace) return null;
     if (item.isOpenNow === true) {
       return {
-        label: item.openStatusLabel || "Open now",
+        label: t.openNow,
         className: "border-sage/25 bg-sage/12 text-sage",
       };
     }
     if (item.isOpenNow === false) {
       return {
-        label: item.openStatusLabel || "Closed",
+        label: t.closed,
         className: "border-rate-1/25 bg-rate-1/10 text-rate-1",
       };
     }
-    if (item.openStatusLabel) {
+    if (item.openStatusLabel || item.isOpenNow === null) {
       return {
-        label: item.openStatusLabel,
+        label: t.hoursUnknown,
         className: "border-warm-border bg-linen text-muted",
       };
     }
@@ -89,7 +88,7 @@ export function ActivityCard({
           <>
             <span className="inline-flex items-center gap-1 rounded-full border border-terracotta/25 bg-terracotta/10 px-2.5 py-1 text-[11px] font-semibold text-terracotta-deep">
               <MapPin className="h-3 w-3 shrink-0" aria-hidden />
-              Nearby Outing
+              {t.nearbyOuting}
             </span>
             {item.distanceLabel && (
               <span className="inline-flex items-center rounded-full border border-warm-border bg-sand/80 px-2.5 py-1 text-[11px] font-medium text-ink/85">
@@ -108,17 +107,17 @@ export function ActivityCard({
           <>
             <span className="inline-flex items-center gap-1 rounded-full border border-warm-border bg-sand px-2.5 py-1 text-[11px] font-semibold text-ink/85">
               <Home className="h-3 w-3 shrink-0 text-muted" aria-hidden />
-              At Home
+              {t.atHome}
             </span>
             <span className="inline-flex items-center gap-1 rounded-full border border-warm-border bg-linen px-2.5 py-1 text-[11px] font-medium text-muted">
               <Clock className="h-3 w-3 shrink-0" aria-hidden />
               {prepLabel}
             </span>
             <span
-              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${energy.badgeClass}`}
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${energyBadgeClass}`}
             >
               <Zap className="h-3 w-3 shrink-0" aria-hidden />
-              {energy.label}
+              {energyLabel}
             </span>
           </>
         )}
@@ -136,7 +135,7 @@ export function ActivityCard({
       <div className="mt-3 rounded-2xl border border-warm-border/70 bg-linen px-3 py-2.5 text-xs leading-relaxed text-ink/90">
         <div className="mb-0.5 flex items-center gap-1.5 font-semibold text-terracotta-deep">
           <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden />
-          <span>Why it fits {childAgeMonths}m</span>
+          <span>{t.whyItFits(childAgeMonths)}</span>
         </div>
         <p>{item.whyItFits}</p>
       </div>
@@ -151,9 +150,7 @@ export function ActivityCard({
             className="flex min-h-11 w-full items-center justify-between rounded-2xl px-2 text-xs font-semibold text-muted transition hover:bg-linen hover:text-ink"
           >
             <span>
-              {isPlace
-                ? "Details & address"
-                : "What you\u2019ll need / Details"}
+              {isPlace ? t.detailsOutingToggle : t.detailsToggle}
             </span>
             <ChevronDown
               className={`h-4 w-4 shrink-0 transition-transform duration-200 ${
@@ -178,7 +175,7 @@ export function ActivityCard({
               {item.materials.length > 0 && (
                 <div>
                   <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted">
-                    What you&apos;ll need
+                    {t.detailsToggle}
                   </p>
                   <div className="flex flex-wrap gap-1.5">
                     {item.materials.map((material) => (
@@ -218,7 +215,7 @@ export function ActivityCard({
           className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-2xl border border-terracotta/25 bg-terracotta/10 px-4 py-2.5 text-sm font-semibold text-terracotta-deep transition hover:border-terracotta hover:bg-terracotta hover:text-white active:scale-[0.99]"
         >
           <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden />
-          <span>We did this · Rate it</span>
+          <span>{t.rateCta}</span>
         </button>
       </div>
     </article>
