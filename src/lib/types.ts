@@ -28,6 +28,8 @@ export const PLACE_CATEGORIES = [
 
 export type PlaceCategory = (typeof PLACE_CATEGORIES)[number];
 
+export type Locale = "en" | "ko";
+
 export interface LocalPlace {
   id: number | null;
   googlePlaceId: string;
@@ -44,7 +46,7 @@ export interface LocalPlace {
   openStatusLabel: string;
   suggestedBucket: TimeBucket;
   isOutdoor: boolean;
-  source: "google_places" | "cache" | "mock";
+  source: "google_places" | "osm" | "cache" | "mock";
 }
 
 export type TimeOfDay =
@@ -96,8 +98,10 @@ export interface RecommendationResponse {
     locationLabel: string;
     weather: WeatherSnapshot;
   };
+  locale: Locale;
   refinementPrompt: string | null;
   provider: string;
+  providerNote?: string | null;
   preferenceSummary: string | null;
   buckets: Record<TimeBucket, RecommendationItem[]>;
 }

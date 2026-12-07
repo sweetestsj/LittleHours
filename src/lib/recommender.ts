@@ -8,6 +8,7 @@ import {
 } from "@/db/schema";
 import type { LearningSignals } from "@/lib/learning";
 import type {
+  Locale,
   LocalPlace,
   PlaceCategory,
   RecommendationItem,
@@ -42,6 +43,10 @@ export interface RankRecommendationsInput {
   places: LocalPlace[];
   learning: LearningSignals;
   refinementPrompt?: string | null;
+  locale?: Locale;
+  locationLabel?: string;
+  excludeIds?: string[];
+  refreshNonce?: number;
   llmConfig?: LlmConfig;
   fetchImpl?: typeof fetch;
 }
@@ -49,6 +54,7 @@ export interface RankRecommendationsInput {
 export interface RankRecommendationsResult {
   buckets: Record<TimeBucket, RecommendationItem[]>;
   provider: string;
+  providerNote: string | null;
 }
 
 const MAX_ITEMS_PER_BUCKET = 4;
@@ -157,11 +163,21 @@ const DOMAIN_KEYWORD_PATTERNS: Array<[RegExp, string]> = [
   [/\b(library)\b/i, "library"],
   [/\b(playground)\b/i, "playground"],
   [/\b(nap|pre-nap|bedtime|wind[\s-]?down)\b/i, "calm-down"],
+  // Korean topic keyword mappings to English activity tags
+  [/(?:물놀이|(?<![동식선건음화])물)/, "water"],
+  [/(?:트럭|자동차)/, "trucks"],
+  [/(?:책|독서|도서관)/, "books"],
+  [/(?:책|독서|도서관)/, "reading"],
+  [/(?:음악|노래|춤)/, "music"],
+  [/(?:그림|미술|색칠|만들기)/, "art"],
+  [/(?:블록|레고|쌓기)/, "blocks"],
+  [/(?:동물|강아지|공룡|물고기|수족관)/, "animals"],
 ];
 
 /**
  * Extracts structured parent constraints and topic keywords from free-text
- * prompts like "he's cranky, no car, loves water" or "something quieter before nap".
+ * prompts like "he's cranky, no car, loves water", "something quieter before nap",
+ * or Korean phrases like "보채고 차 없고 물놀이 좋아해".
  */
 export function parseRefinementConstraints(
   prompt: string | null | undefined
@@ -183,41 +199,47 @@ export function parseRefinementConstraints(
   const preferCalm =
     /\b(cranky|fussy|tired|overtired|sleepy|quiet|quieter|calm|calmer|chill|gentle|cozy|soothing|meltdown|wind[\s-]?down|nap|before nap|low[\s-]?energy)\b/.test(
       normalized
-    );
+    ) || /(?:짜증|보채|피곤|졸려|졸리|낮잠|조용|차분)/.test(normalized);
 
   const preferActive =
     /\b(active|wild|wiggles|wiggly|hyper|energetic|high[\s-]?energy|burn\s+(energy|steam)|run|running|jump|jumping|climb|climbing|bouncy)\b/.test(
       normalized
-    );
+    ) || /(?:에너지|뛰어|활동|신나|힘\s*빼)/.test(normalized);
 
   const indoorOnly =
     /\b(indoor|indoors|inside|stay\s+home|at\s+home|home\s+only|stay\s+in|don'?t\s+want\s+to\s+go\s+out|no\s+going\s+out)\b/.test(
+      normalized
+    ) ||
+    /(?:실내|집안|집\s*안|집에서|안에서|추워|추운|비\s*오|비\s*와|비가|비오는|(?<![모수편특])집(?![중합]))/.test(
       normalized
     );
 
   const outdoorOnly =
     !indoorOnly &&
-    /\b(outdoor|outdoors|outside|fresh\s+air|sunshine|backyard)\b/.test(
+    (/\b(outdoor|outdoors|outside|fresh\s+air|sunshine|backyard)\b/.test(
       normalized
-    );
+    ) ||
+      /(?:야외|밖|공원|놀이터|산책)/.test(normalized));
 
   const noCar =
     /\b(no\s+car|without\s+a?\s*car|don'?t\s+have\s+a?\s*car|no\s+driving|don'?t\s+drive|walk(?:ing|able)?\s+only|on\s+foot|stroller\s+only|walking\s+distance)\b/.test(
       normalized
-    );
+    ) || /(?:차\s*없|도보|걸어서|유모차)/.test(normalized);
 
   const lowPrep =
     /\b(low[\s-]?prep|no[\s-]?prep|zero[\s-]?prep|quick|easy|simple|minimal|low[\s-]?mess|no[\s-]?mess|exhausted|lazy|cranky|tired)\b/.test(
       normalized
-    );
+    ) || /(?:간단|준비\s*없|바로|쉽게)/.test(normalized);
 
   const keywordSet = new Set<string>();
 
-  // Strip negated transport phrases so "no car" does not trigger the "car" -> "trucks" keyword
-  const keywordSource = normalized.replace(
-    /\b(no\s+car|without\s+a?\s*car|don'?t\s+have\s+a?\s*car|no\s+driving|don'?t\s+drive)\b/g,
-    " "
-  );
+  // Strip negated transport phrases so "no car" / "차 없" does not trigger vehicle keywords
+  const keywordSource = normalized
+    .replace(
+      /\b(no\s+car|without\s+a?\s*car|don'?t\s+have\s+a?\s*car|no\s+driving|don'?t\s+drive)\b/g,
+      " "
+    )
+    .replace(/차\s*없[이으고는]?/g, " ");
 
   for (const [pattern, canonical] of DOMAIN_KEYWORD_PATTERNS) {
     if (pattern.test(keywordSource)) {
@@ -437,10 +459,22 @@ function matchesKeyword(item: RecommendationItem, keyword: string): boolean {
   return haystack.includes(needle);
 }
 
+function computeRefreshJitter(id: string, refreshNonce?: number): number {
+  if (!refreshNonce || refreshNonce <= 0) return 0;
+  const key = `${id}::${refreshNonce}`;
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i += 1) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % 9;
+}
+
 function scoreCandidate(
   candidate: CandidateMeta,
   input: RankRecommendationsInput,
-  constraints: RefinementConstraints
+  constraints: RefinementConstraints,
+  excludeIdSet: Set<string>
 ): number {
   const { item } = candidate;
   const { childAgeMonths, weather, timeOfDay, learning, childNotes } = input;
@@ -665,6 +699,14 @@ function scoreCandidate(
     score += Math.min(keywordBonus, 52);
   }
 
+  // 7. Refresh / Shuffle rotation
+  if (excludeIdSet.has(item.id)) {
+    score -= 45;
+  }
+  if (input.refreshNonce && input.refreshNonce > 0) {
+    score += computeRefreshJitter(item.id, input.refreshNonce);
+  }
+
   return Math.round(score);
 }
 
@@ -755,6 +797,8 @@ function selectBalancedBucketItems(
 
 const llmBucketEntrySchema = z.object({
   id: z.string().min(1),
+  title: z.string().min(1).max(160).optional(),
+  description: z.string().min(1).max(500).optional(),
   whyItFits: z.string().min(1).max(320).optional(),
 });
 
@@ -775,13 +819,15 @@ function stripJsonCodeFences(raw: string): string {
 
 function buildLlmPrompt(
   input: RankRecommendationsInput,
-  candidatePoolByBucket: Record<TimeBucket, RecommendationItem[]>
+  candidatePoolByBucket: Record<TimeBucket, RecommendationItem[]>,
+  locale: Locale
 ): string {
   const compactCandidates: Record<
     TimeBucket,
     Array<{
       id: string;
       title: string;
+      description: string;
       sourceType: string;
       setting: string;
       energyLevel: string;
@@ -803,6 +849,7 @@ function buildLlmPrompt(
       .map((item) => ({
         id: item.id,
         title: item.title,
+        description: item.description,
         sourceType: item.sourceType,
         setting: item.setting,
         energyLevel: item.energyLevel,
@@ -813,9 +860,26 @@ function buildLlmPrompt(
       }));
   }
 
+  const locationLabel = input.locationLabel?.trim() || "Nearby";
+  const isKorean = locale === "ko";
+
+  const languageInstructions = isKorean
+    ? [
+        `Language (locale=ko): Write natural, warm, parent-friendly Korean for "title", "description", and "whyItFits" on every selected item! Keep place proper names recognizable (you may add natural Korean phrasing around them), and make every "whyItFits" feel tailored to ${input.childName}, ${locationLabel}, the weather, and the parent's request.`,
+        `Return STRICT JSON only with shape:`,
+        `{"buckets":{"quick":[{"id":"...","title":"...","description":"...","whyItFits":"..."}],"one_hour":[...],"two_hours":[...],"half_full_day":[...]}}`,
+      ]
+    : [
+        `Language (locale=en): Write a warm, concise, personalized 1-sentence "whyItFits" in English tailored to ${input.childName}, ${locationLabel}, the weather, and the live request.`,
+        `Return STRICT JSON only with shape:`,
+        `{"buckets":{"quick":[{"id":"...","whyItFits":"..."}],"one_hour":[...],"two_hours":[...],"half_full_day":[...]}}`,
+      ];
+
   return [
     `You are LittleHours, a warm, practical toddler activity planner.`,
     `Child: ${input.childName}, age ${input.childAgeMonths} months.${input.childNotes ? ` Notes: ${input.childNotes}` : ""}`,
+    `Location: ${locationLabel}.`,
+    `Locale: ${locale}.`,
     `Context: timeOfDay=${input.timeOfDay}, weather=${input.weather.summary} (${input.weather.temperatureF}F, outdoorFriendly=${input.weather.outdoorFriendly}).`,
     input.learning.summaryText
       ? `Learned preferences: ${input.learning.summaryText}`
@@ -823,12 +887,17 @@ function buildLlmPrompt(
     input.refinementPrompt
       ? `Parent live request: "${input.refinementPrompt}"`
       : `Parent live request: none.`,
-    `Task: For each of the 4 buckets (quick, one_hour, two_hours, half_full_day), pick and order the best up to 4 candidate IDs from the provided list and write a warm, concise, personalized 1-sentence "whyItFits" tailored to the child, weather, and live request.`,
-    `Only use IDs that exist in that bucket's candidates. Return STRICT JSON only with shape:`,
-    `{"buckets":{"quick":[{"id":"...","whyItFits":"..."}],"one_hour":[...],"two_hours":[...],"half_full_day":[...]}}`,
+    input.refreshNonce && input.refreshNonce > 0
+      ? `Refresh requested: prioritize fresh variety from the top candidates.`
+      : ``,
+    `Task: For each of the 4 buckets (quick, one_hour, two_hours, half_full_day), pick and order the best up to 4 candidate IDs from the provided list.`,
+    `Only use IDs that exist in that bucket's candidates.`,
+    ...languageInstructions,
     `Candidates:`,
     JSON.stringify(compactCandidates),
-  ].join("\n");
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 async function callLlmProvider(
@@ -925,7 +994,7 @@ async function callLlmProvider(
     const baseUrl = (
       config.baseUrl?.trim() || "https://generativelanguage.googleapis.com/v1beta"
     ).replace(/\/$/, "");
-    const model = config.model?.trim() || "gemini-2.0-flash";
+    const model = config.model?.trim() || "gemini-2.5-flash";
     const response = await fetchImpl(
       `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
       {
@@ -961,6 +1030,112 @@ async function callLlmProvider(
   }
 }
 
+type ResolvedLlm =
+  | {
+      provider: "openai" | "anthropic" | "gemini";
+      apiKey: string;
+      model: string;
+      baseUrl?: string;
+    }
+  | {
+      provider: null;
+      reason: string;
+    };
+
+function resolveLlmConfig(llmConfig?: LlmConfig): ResolvedLlm {
+  const explicitApiKey =
+    llmConfig?.apiKey?.trim() || process.env.LLM_API_KEY?.trim() || "";
+  const geminiKey =
+    process.env.GEMINI_API_KEY?.trim() ||
+    process.env.GOOGLE_API_KEY?.trim() ||
+    "";
+  const rawProvider = (
+    llmConfig?.provider ||
+    process.env.LLM_PROVIDER ||
+    "auto"
+  )
+    .trim()
+    .toLowerCase();
+  const modelOverride =
+    llmConfig?.model?.trim() || process.env.LLM_MODEL?.trim() || "";
+  const baseUrl =
+    llmConfig?.baseUrl?.trim() || process.env.LLM_BASE_URL?.trim() || undefined;
+
+  if (rawProvider === "auto") {
+    if (geminiKey) {
+      return {
+        provider: "gemini",
+        apiKey: geminiKey,
+        model: modelOverride || "gemini-2.5-flash",
+        baseUrl,
+      };
+    }
+    if (explicitApiKey) {
+      return {
+        provider: "openai",
+        apiKey: explicitApiKey,
+        model: modelOverride || "gpt-4o-mini",
+        baseUrl,
+      };
+    }
+    return {
+      provider: null,
+      reason: "Set GEMINI_API_KEY in .env to enable Gemini AI",
+    };
+  }
+
+  if (rawProvider === "gemini") {
+    const apiKey = explicitApiKey || geminiKey;
+    if (!apiKey) {
+      return {
+        provider: null,
+        reason: "Set GEMINI_API_KEY in .env to enable Gemini AI",
+      };
+    }
+    return {
+      provider: "gemini",
+      apiKey,
+      model: modelOverride || "gemini-2.5-flash",
+      baseUrl,
+    };
+  }
+
+  if (rawProvider === "openai") {
+    if (!explicitApiKey) {
+      return {
+        provider: null,
+        reason: "Set LLM_API_KEY in .env to enable OpenAI",
+      };
+    }
+    return {
+      provider: "openai",
+      apiKey: explicitApiKey,
+      model: modelOverride || "gpt-4o-mini",
+      baseUrl,
+    };
+  }
+
+  if (rawProvider === "anthropic") {
+    if (!explicitApiKey) {
+      return {
+        provider: null,
+        reason: "Set LLM_API_KEY in .env to enable Anthropic",
+      };
+    }
+    return {
+      provider: "anthropic",
+      apiKey: explicitApiKey,
+      model: modelOverride || "claude-3-5-haiku-latest",
+      baseUrl,
+    };
+  }
+
+  return {
+    provider: null,
+    reason: "Set GEMINI_API_KEY in .env to enable Gemini AI",
+  };
+}
+
 /**
  * Ranks age-appropriate activities and local places into the 4 time buckets,
  * applying weather, time-of-day, learning-loop, and free-text refinement signals,
@@ -969,7 +1144,9 @@ async function callLlmProvider(
 export async function rankRecommendations(
   input: RankRecommendationsInput
 ): Promise<RankRecommendationsResult> {
+  const locale: Locale = input.locale ?? "en";
   const constraints = parseRefinementConstraints(input.refinementPrompt);
+  const excludeIdSet = new Set(input.excludeIds ?? []);
 
   const candidatesByBucket: Record<TimeBucket, CandidateMeta[]> = {
     quick: [],
@@ -981,7 +1158,12 @@ export async function rankRecommendations(
   for (const activity of input.activities) {
     if (!activity.isActive) continue;
     const candidate = activityToCandidate(activity);
-    candidate.item.score = scoreCandidate(candidate, input, constraints);
+    candidate.item.score = scoreCandidate(
+      candidate,
+      input,
+      constraints,
+      excludeIdSet
+    );
     candidate.item = tailorWhyItFitsForRefinement(
       candidate.item,
       constraints,
@@ -992,7 +1174,12 @@ export async function rankRecommendations(
 
   for (const place of input.places) {
     const candidate = placeToCandidate(place, input.childAgeMonths);
-    candidate.item.score = scoreCandidate(candidate, input, constraints);
+    candidate.item.score = scoreCandidate(
+      candidate,
+      input,
+      constraints,
+      excludeIdSet
+    );
     candidate.item = tailorWhyItFitsForRefinement(
       candidate.item,
       constraints,
@@ -1024,24 +1211,16 @@ export async function rankRecommendations(
     ),
   };
 
-  // Resolve LLM configuration
-  const effectiveConfig: LlmConfig = input.llmConfig ?? {
-    provider: process.env.LLM_PROVIDER,
-    apiKey: process.env.LLM_API_KEY,
-    model: process.env.LLM_MODEL,
-    baseUrl: process.env.LLM_BASE_URL,
-  };
+  const resolvedLlm = resolveLlmConfig(input.llmConfig);
 
-  const normalizedProvider = effectiveConfig.provider?.trim().toLowerCase();
-  const isSupportedLlm =
-    normalizedProvider === "openai" ||
-    normalizedProvider === "anthropic" ||
-    normalizedProvider === "gemini";
-
-  if (!isSupportedLlm || !effectiveConfig.apiKey?.trim()) {
+  if (!resolvedLlm.provider) {
+    console.info(
+      `[LittleHours LLM] Using local fallback ranker (${resolvedLlm.reason})`
+    );
     return {
       buckets: deterministicBuckets,
       provider: "fallback",
+      providerNote: resolvedLlm.reason,
     };
   }
 
@@ -1059,11 +1238,25 @@ export async function rankRecommendations(
       .map((c) => c.item);
   }
 
+  const providerLabel =
+    resolvedLlm.provider === "gemini"
+      ? `gemini:${resolvedLlm.model}`
+      : resolvedLlm.provider;
+
+  console.info(
+    `[LittleHours LLM] Calling ${providerLabel} (locale=${locale}, location="${input.locationLabel ?? "Nearby"}")`
+  );
+
   try {
-    const prompt = buildLlmPrompt(input, poolByBucket);
+    const prompt = buildLlmPrompt(input, poolByBucket, locale);
     const rawText = await callLlmProvider(
-      normalizedProvider,
-      effectiveConfig,
+      resolvedLlm.provider,
+      {
+        provider: resolvedLlm.provider,
+        apiKey: resolvedLlm.apiKey,
+        model: resolvedLlm.model,
+        baseUrl: resolvedLlm.baseUrl,
+      },
       prompt,
       input.fetchImpl ?? fetch
     );
@@ -1072,9 +1265,17 @@ export async function rankRecommendations(
     const validated = llmResponseSchema.safeParse(parsedJson);
 
     if (!validated.success) {
+      const note =
+        resolvedLlm.provider === "gemini"
+          ? "Gemini request failed; using local ranker"
+          : `${resolvedLlm.provider} request failed; using local ranker`;
+      console.warn(
+        `[LittleHours LLM] ${providerLabel} returned invalid schema; falling back to local ranker`
+      );
       return {
         buckets: deterministicBuckets,
         provider: "fallback",
+        providerNote: note,
       };
     }
 
@@ -1100,6 +1301,8 @@ export async function rankRecommendations(
         seen.add(entry.id);
         selected.push({
           ...base,
+          title: entry.title?.trim() || base.title,
+          description: entry.description?.trim() || base.description,
           whyItFits: entry.whyItFits?.trim() || base.whyItFits,
         });
       }
@@ -1115,14 +1318,25 @@ export async function rankRecommendations(
       mergedBuckets[bucket] = selected;
     }
 
+    console.info(
+      `[LittleHours LLM] Succeeded via ${providerLabel} (locale=${locale})`
+    );
+
     return {
       buckets: mergedBuckets,
-      provider: normalizedProvider,
+      provider: providerLabel,
+      providerNote: null,
     };
-  } catch {
+  } catch (error) {
+    const note =
+      resolvedLlm.provider === "gemini"
+        ? "Gemini request failed; using local ranker"
+        : `${resolvedLlm.provider} request failed; using local ranker`;
+    console.warn(`[LittleHours LLM] ${providerLabel} failed:`, error);
     return {
       buckets: deterministicBuckets,
       provider: "fallback",
+      providerNote: note,
     };
   }
 }

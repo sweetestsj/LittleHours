@@ -10,10 +10,15 @@ import {
 } from "@/db/schema";
 import { seedDatabase } from "@/db/seed";
 import { calculateAgeInMonths, formatAgeLabel } from "@/lib/age";
+import { reverseGeocode } from "@/lib/geocode";
 import { getLearningSignals } from "@/lib/learning";
 import { getNearbyPlaces } from "@/lib/places";
 import { rankRecommendations } from "@/lib/recommender";
-import type { ChildProfileView, RecommendationResponse } from "@/lib/types";
+import type {
+  ChildProfileView,
+  Locale,
+  RecommendationResponse,
+} from "@/lib/types";
 import { fetchWeather, getTimeOfDay } from "@/lib/weather";
 
 export const dynamic = "force-dynamic";
@@ -29,6 +34,10 @@ const refineInputSchema = z.object({
   lng: z.number().min(-180).max(180).optional(),
   city: z.string().trim().min(1).max(120).optional(),
   refinementPrompt: z.string().trim().max(500),
+  locale: z.enum(["en", "ko"]).optional().default("en"),
+  excludeIds: z.array(z.string().min(1).max(200)).max(60).optional(),
+  refreshNonce: z.number().int().min(0).optional(),
+  forceRefresh: z.boolean().optional(),
 });
 
 function resolveChild(db: AppDatabase, childId?: number): Child | null {
@@ -62,6 +71,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     const db = getDb();
     const { sessionId, city } = validated.data;
+    const locale: Locale = validated.data.locale ?? "en";
     const refinementPrompt = validated.data.refinementPrompt.trim() || null;
 
     let priorSession:
@@ -90,6 +100,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
+    const hasResolvedCoords =
+      (validated.data.lat !== undefined && validated.data.lng !== undefined) ||
+      (priorSession?.lat != null && priorSession?.lng != null);
     const lat =
       validated.data.lat ??
       priorSession?.lat ??
@@ -98,11 +111,24 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       validated.data.lng ??
       priorSession?.lng ??
       (Number.isFinite(DEFAULT_LNG) ? DEFAULT_LNG : -122.4194);
-    const locationLabel =
-      city ??
-      (validated.data.lat !== undefined || priorSession?.lat != null
-        ? "Near you"
-        : DEFAULT_CITY);
+
+    const rawCity = city?.trim();
+    const needsReverseGeocode =
+      hasResolvedCoords && (!rawCity || /^nearby$/i.test(rawCity));
+
+    const weatherPromise = fetchWeather(lat, lng);
+
+    let locationLabel: string;
+    if (needsReverseGeocode) {
+      const geocoded = await reverseGeocode(lat, lng, { locale }).catch(
+        () => null
+      );
+      locationLabel = geocoded ?? (locale === "ko" ? "내 주변" : "Near you");
+    } else if (rawCity) {
+      locationLabel = rawCity;
+    } else {
+      locationLabel = DEFAULT_CITY;
+    }
 
     const ageMonths = calculateAgeInMonths(child.birthdate);
     const childView: ChildProfileView = {
@@ -115,8 +141,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     };
 
     const [weather, places] = await Promise.all([
-      fetchWeather(lat, lng),
-      getNearbyPlaces(db, lat, lng),
+      weatherPromise,
+      getNearbyPlaces(db, lat, lng, {
+        forceRefresh: validated.data.forceRefresh,
+        locationLabel,
+      }),
     ]);
 
     const timeContext = getTimeOfDay();
@@ -128,7 +157,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     const learning = getLearningSignals(db, child.id);
 
-    const { buckets, provider } = await rankRecommendations({
+    const { buckets, provider, providerNote } = await rankRecommendations({
       childAgeMonths: ageMonths,
       childName: child.name,
       childNotes: child.notes,
@@ -138,6 +167,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       places,
       learning,
       refinementPrompt,
+      locale,
+      locationLabel,
+      excludeIds: validated.data.excludeIds,
+      refreshNonce: validated.data.refreshNonce,
     });
 
     const now = Date.now();
@@ -171,8 +204,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         locationLabel,
         weather,
       },
+      locale,
       refinementPrompt,
       provider,
+      providerNote,
       preferenceSummary: learning.summaryText,
       buckets,
     };
