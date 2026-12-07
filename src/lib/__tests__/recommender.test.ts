@@ -15,6 +15,7 @@ import {
 } from "@/lib/learning";
 import {
   buildPlaceLinks,
+  clearGeminiModelCache,
   parseRefinementConstraints,
   rankRecommendations,
   sanitizeExternalUrl,
@@ -947,6 +948,101 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
         rinconada.links?.some((l) => l.url.toLowerCase().includes("javascript:"))
       ).toBe(false);
     } finally {
+      sqlite.close();
+    }
+  });
+
+  it("auto-discovers a working Gemini Flash model via /models when default model returns 404", async () => {
+    clearGeminiModelCache();
+    const { db, sqlite } = createDatabase(":memory:");
+    try {
+      seedDatabase(db);
+      const allActivities = db.select().from(activities).all();
+
+      const mockedFetch = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("gemini-2.5-flash:generateContent")) {
+          return new Response(
+            JSON.stringify({ error: { message: "Model not found" } }),
+            { status: 404 }
+          );
+        }
+        if (url.includes("/models?key=")) {
+          return new Response(
+            JSON.stringify({
+              models: [
+                {
+                  name: "models/gemini-flash-latest",
+                  supportedGenerationMethods: ["generateContent"],
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url.includes("gemini-flash-latest:generateContent")) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          buckets: {
+                            quick: [
+                              {
+                                sourceType: "custom",
+                                title: "Las Colinas Canal Duck Walk",
+                                description:
+                                  "Stroll along the shaded Mandalay Canal path spotting ducks and water taxis.",
+                                whyItFits:
+                                  "Easy stroller-friendly walk right in Las Colinas for a 22-month-old.",
+                                setting: "outdoor",
+                                energyLevel: "moderate",
+                                prepMinutes: 5,
+                                materials: ["Stroller", "Water cup"],
+                                tags: ["walk", "ducks"],
+                                mapsQuery: "Mandalay Canal Walk, Las Colinas, Irving TX",
+                              },
+                            ],
+                          },
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response("Unexpected URL", { status: 500 });
+      });
+
+      const result = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        locationLabel: "Las Colinas, Irving",
+        locale: "en",
+        weather: makeWeather(),
+        timeOfDay: "morning",
+        activities: allActivities,
+        places: makeSamplePlaces(),
+        learning: makeEmptyLearning(),
+        llmConfig: {
+          provider: "gemini",
+          apiKey: "test-gemini-key",
+        },
+        fetchImpl: mockedFetch,
+      });
+
+      expect(result.provider).toBe("gemini:gemini-flash-latest");
+      expect(result.providerNote).toBeNull();
+      expect(result.buckets.quick[0]?.title).toBe("Las Colinas Canal Duck Walk");
+      expect(mockedFetch).toHaveBeenCalledTimes(3);
+    } finally {
+      clearGeminiModelCache();
       sqlite.close();
     }
   });

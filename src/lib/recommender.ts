@@ -1035,13 +1035,103 @@ function buildLlmPrompt(
     .join("\n");
 }
 
+const GEMINI_MODEL_CACHE_TTL_MS = 60 * 60 * 1000;
+let cachedGeminiModel: { model: string; expiresAt: number } | null = null;
+
+function getCachedGeminiModel(): string | null {
+  if (!cachedGeminiModel) return null;
+  if (Date.now() > cachedGeminiModel.expiresAt) {
+    cachedGeminiModel = null;
+    return null;
+  }
+  return cachedGeminiModel.model;
+}
+
+function setCachedGeminiModel(model: string): void {
+  cachedGeminiModel = {
+    model,
+    expiresAt: Date.now() + GEMINI_MODEL_CACHE_TTL_MS,
+  };
+}
+
+export function clearGeminiModelCache(): void {
+  cachedGeminiModel = null;
+}
+
+const PREFERRED_GEMINI_FLASH_MODELS = [
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-flash-latest",
+  "gemini-3-flash-preview",
+  "gemini-2.0-flash",
+  "gemini-2.0-flash-lite",
+  "gemini-1.5-flash",
+];
+
+async function discoverGeminiFlashModel(
+  baseUrl: string,
+  apiKey: string,
+  fetchImpl: typeof fetch,
+  signal: AbortSignal
+): Promise<string | null> {
+  try {
+    const res = await fetchImpl(
+      `${baseUrl}/models?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "GET",
+        headers: { "x-goog-api-key": apiKey },
+        signal,
+      }
+    );
+    if (!res.ok) return null;
+    const payload = (await res.json()) as {
+      models?: Array<{
+        name?: string;
+        supportedGenerationMethods?: string[];
+      }>;
+    };
+    const usable = (payload.models ?? [])
+      .filter(
+        (m) =>
+          typeof m.name === "string" &&
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes("generateContent")
+      )
+      .map((m) => m.name!.replace(/^models\//, ""));
+
+    for (const preferred of PREFERRED_GEMINI_FLASH_MODELS) {
+      if (usable.includes(preferred)) return preferred;
+    }
+
+    const flashCandidate = usable.find(
+      (name) =>
+        name.includes("flash") &&
+        !name.includes("audio") &&
+        !name.includes("image") &&
+        !name.includes("tts") &&
+        !name.includes("embedding")
+    );
+    if (flashCandidate) return flashCandidate;
+
+    const anyGemini = usable.find(
+      (name) =>
+        name.startsWith("gemini-") &&
+        !name.includes("embedding") &&
+        !name.includes("aqa")
+    );
+    return anyGemini ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function callLlmProvider(
   provider: "openai" | "anthropic" | "gemini",
   config: LlmConfig,
   prompt: string,
   fetchImpl: typeof fetch
-): Promise<string> {
-  const apiKey = config.apiKey?.trim();
+): Promise<{ text: string; actualModel: string }> {
+  const apiKey = config.apiKey?.trim().replace(/^["']|["']$/g, "");
   if (!apiKey) {
     throw new Error("Missing LLM API key");
   }
@@ -1079,7 +1169,10 @@ async function callLlmProvider(
       });
 
       if (!response.ok) {
-        throw new Error(`OpenAI API returned ${response.status}`);
+        const errText = await response.text().catch(() => "");
+        throw new Error(
+          `OpenAI API returned ${response.status}${errText ? `: ${errText.slice(0, 200)}` : ""}`
+        );
       }
 
       const data = (await response.json()) as {
@@ -1087,7 +1180,7 @@ async function callLlmProvider(
       };
       const content = data.choices?.[0]?.message?.content;
       if (!content) throw new Error("Empty OpenAI response");
-      return content;
+      return { text: content, actualModel: model };
     }
 
     if (provider === "anthropic") {
@@ -1114,7 +1207,10 @@ async function callLlmProvider(
       });
 
       if (!response.ok) {
-        throw new Error(`Anthropic API returned ${response.status}`);
+        const errText = await response.text().catch(() => "");
+        throw new Error(
+          `Anthropic API returned ${response.status}${errText ? `: ${errText.slice(0, 200)}` : ""}`
+        );
       }
 
       const data = (await response.json()) as {
@@ -1122,45 +1218,107 @@ async function callLlmProvider(
       };
       const textBlock = data.content?.find((c) => c.type === "text")?.text;
       if (!textBlock) throw new Error("Empty Anthropic response");
-      return textBlock;
+      return { text: textBlock, actualModel: model };
     }
 
     // gemini
     const baseUrl = (
       config.baseUrl?.trim() || "https://generativelanguage.googleapis.com/v1beta"
     ).replace(/\/$/, "");
-    const model = config.model?.trim() || "gemini-2.5-flash";
-    const response = await fetchImpl(
-      `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.75,
-            maxOutputTokens: 3200,
-            responseMimeType: "application/json",
-          },
-        }),
-        signal: controller.signal,
-      }
-    );
+    const requestedModel =
+      config.model?.trim() || getCachedGeminiModel() || "gemini-2.5-flash";
 
-    if (!response.ok) {
-      throw new Error(`Gemini API returned ${response.status}`);
+    const tryGeminiModel = async (
+      candidateModel: string
+    ): Promise<{ ok: true; text: string } | { ok: false; status: number; detail: string }> => {
+      const response = await fetchImpl(
+        `${baseUrl}/models/${encodeURIComponent(candidateModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.75,
+              maxOutputTokens: 3200,
+              responseMimeType: "application/json",
+            },
+          }),
+          signal: controller.signal,
+        }
+      );
+
+      if (!response.ok) {
+        const rawErr = await response.text().catch(() => "");
+        const detail = rawErr.replace(/\s+/g, " ").slice(0, 240);
+        return { ok: false, status: response.status, detail };
+      }
+
+      const data = (await response.json()) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string }> };
+        }>;
+      };
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!text) {
+        return { ok: false, status: 502, detail: "Empty Gemini response" };
+      }
+      return { ok: true, text };
+    };
+
+    const firstAttempt = await tryGeminiModel(requestedModel);
+    if (firstAttempt.ok) {
+      setCachedGeminiModel(requestedModel);
+      return { text: firstAttempt.text, actualModel: requestedModel };
     }
 
-    const data = (await response.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    };
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) throw new Error("Empty Gemini response");
-    return text;
+    if (firstAttempt.status === 404) {
+      console.warn(
+        `[LittleHours LLM] Gemini model "${requestedModel}" returned 404 (${firstAttempt.detail || "not found"}); discovering available Gemini Flash model...`
+      );
+      const discovered = await discoverGeminiFlashModel(
+        baseUrl,
+        apiKey,
+        fetchImpl,
+        controller.signal
+      );
+      const fallbackModels = Array.from(
+        new Set(
+          [
+            discovered,
+            "gemini-flash-latest",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash",
+            "gemini-1.5-flash",
+          ].filter(
+            (m): m is string => Boolean(m) && m !== requestedModel
+          )
+        )
+      );
+
+      for (const fallbackModel of fallbackModels) {
+        const retry = await tryGeminiModel(fallbackModel);
+        if (retry.ok) {
+          console.info(
+            `[LittleHours LLM] Auto-discovered working Gemini model: ${fallbackModel}`
+          );
+          setCachedGeminiModel(fallbackModel);
+          return { text: retry.text, actualModel: fallbackModel };
+        }
+        if (retry.status !== 404) {
+          throw new Error(
+            `Gemini API (${fallbackModel}) returned ${retry.status}${retry.detail ? `: ${retry.detail}` : ""}`
+          );
+        }
+      }
+    }
+
+    throw new Error(
+      `Gemini API (${requestedModel}) returned ${firstAttempt.status}${firstAttempt.detail ? `: ${firstAttempt.detail}` : ""}`
+    );
   } finally {
     clearTimeout(timeout);
   }
@@ -1395,7 +1553,7 @@ export async function rankRecommendations(
 
   try {
     const prompt = buildLlmPrompt(input, poolByBucket, constraints, locale);
-    const rawText = await callLlmProvider(
+    const { text: rawText, actualModel } = await callLlmProvider(
       resolvedLlm.provider,
       {
         provider: resolvedLlm.provider,
@@ -1406,6 +1564,10 @@ export async function rankRecommendations(
       prompt,
       input.fetchImpl ?? fetch
     );
+    const finalProviderLabel =
+      resolvedLlm.provider === "gemini"
+        ? `gemini:${actualModel}`
+        : resolvedLlm.provider;
     const cleaned = stripJsonCodeFences(rawText);
     const parsedJson: unknown = JSON.parse(cleaned);
     const validated = llmResponseSchema.safeParse(parsedJson);
@@ -1618,12 +1780,12 @@ export async function rankRecommendations(
     }
 
     console.info(
-      `[LittleHours LLM] Succeeded via ${providerLabel} (locale=${locale})`
+      `[LittleHours LLM] Succeeded via ${finalProviderLabel} (locale=${locale})`
     );
 
     return {
       buckets: mergedBuckets,
-      provider: providerLabel,
+      provider: finalProviderLabel,
       providerNote: null,
     };
   } catch (error) {
