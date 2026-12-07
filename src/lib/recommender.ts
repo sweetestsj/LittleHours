@@ -307,7 +307,7 @@ export function sanitizeExternalUrl(
 }
 
 /**
- * Builds clickable Maps, optional Website, and Hours & Info search links for a place/outing.
+ * Builds clickable Website-first (or Events & Hours fallback) and Directions links for a place/outing.
  */
 export function buildPlaceLinks(input: {
   name: string;
@@ -322,40 +322,44 @@ export function buildPlaceLinks(input: {
   const cleanName = input.name.trim();
   const cleanLocation = input.locationLabel?.trim() || "";
   const cleanAddress = input.address?.trim() || "";
-  const fallbackQuery =
-    input.mapsQuery?.trim() ||
-    (cleanAddress
-      ? `${cleanName} ${cleanAddress}`
-      : cleanLocation
-        ? `${cleanName} ${cleanLocation}`
-        : cleanName);
+  const cleanMapsQuery = input.mapsQuery?.trim() || "";
 
-  const safeMapsUrl =
-    sanitizeExternalUrl(input.mapsUrl) ??
-    `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(fallbackQuery)}`;
-
-  const links: RecommendationLink[] = [
-    {
-      kind: "maps",
-      label: isKo ? "지도" : "Maps",
-      url: safeMapsUrl,
-    },
-  ];
+  const links: RecommendationLink[] = [];
 
   const safeWebsiteUrl = sanitizeExternalUrl(input.websiteUrl);
   if (safeWebsiteUrl) {
     links.push({
       kind: "website",
-      label: isKo ? "웹사이트" : "Website",
+      label: isKo ? "웹사이트 보기" : "Visit Website",
       url: safeWebsiteUrl,
+    });
+  } else {
+    const searchQuery = [cleanName, cleanLocation, "hours events"]
+      .filter(Boolean)
+      .join(" ");
+    links.push({
+      kind: "search",
+      label: isKo ? "일정·운영시간" : "Events & Hours",
+      url: `https://www.google.com/search?q=${encodeURIComponent(searchQuery)}`,
     });
   }
 
-  const searchQuery = `${cleanName} ${cleanLocation}`.trim();
+  let safeMapsUrl = sanitizeExternalUrl(input.mapsUrl);
+  if (!safeMapsUrl) {
+    if (cleanAddress) {
+      safeMapsUrl = `https://www.google.com/maps/place/${encodeURIComponent(`${cleanName}, ${cleanAddress}`)}`;
+    } else {
+      const fallbackPlace =
+        cleanMapsQuery ||
+        (cleanLocation ? `${cleanName}, ${cleanLocation}` : cleanName);
+      safeMapsUrl = `https://www.google.com/maps/place/${encodeURIComponent(fallbackPlace)}`;
+    }
+  }
+
   links.push({
-    kind: "search",
-    label: isKo ? "정보 검색" : "Hours & Info",
-    url: `https://www.google.com/search?q=${encodeURIComponent(searchQuery)}`,
+    kind: "maps",
+    label: isKo ? "길찾기" : "Directions",
+    url: safeMapsUrl,
   });
 
   return links;
@@ -1020,12 +1024,14 @@ function buildLlmPrompt(
     `- Each "whyItFits" must be a tailored 1-sentence reason referencing ${input.childName}'s age (${input.childAgeMonths} months), today's weather, mood, or ${locationLabel}.`,
     `- You may EITHER invent brand-new at-home ideas ("sourceType":"custom") and real local outings ("sourceType":"place") in ${locationLabel}, OR adapt/reference a strong candidate from the grounding list below by keeping its "id".`,
     mixInstruction,
-    `- For EVERY outing ("sourceType":"place"), ALWAYS include "mapsQuery" (e.g. "Palo Alto Junior Museum & Zoo, Palo Alto, CA") and "address" if known, plus "websiteUrl" ONLY if you are confident it is a real official https:// URL (otherwise null).`,
+    `- For EVERY local outing/event/park/library/museum ("sourceType":"place"):`,
+    `  1) ALWAYS provide the exact official venue name + full street address in "address" and "mapsQuery" (e.g. "Cozby Library and Community Commons, 177 N Heartz Rd, Coppell, TX 75019") so Google Maps opens the exact POI page.`,
+    `  2) Provide the real official "websiteUrl" (city parks & rec, public library events/storytime page, museum/zoo official website) whenever known so parents have a direct prominent button to the event/venue website (use null only if unsure).`,
     ...languageInstructions,
     `Return STRICT JSON only (no markdown) with shape:`,
     `{"buckets":{"quick":[...],"one_hour":[...],"two_hours":[...],"half_full_day":[...]}}`,
     `Each item shape:`,
-    `{"id":"optional-candidate-id","sourceType":"custom"|"place"|"generic","title":"...","description":"2 concrete sentences","whyItFits":"1 tailored sentence","setting":"indoor"|"outdoor"|"either","energyLevel":"calm"|"moderate"|"active","prepMinutes":5,"materials":["item1","item2"],"tags":["tag1","tag2"],"address":"optional or null","mapsQuery":"Place Name, City (required for outings)","websiteUrl":"https://... or null"}`,
+    `{"id":"optional-candidate-id","sourceType":"custom"|"place"|"generic","title":"...","description":"2 concrete sentences","whyItFits":"1 tailored sentence","setting":"indoor"|"outdoor"|"either","energyLevel":"calm"|"moderate"|"active","prepMinutes":5,"materials":["item1","item2"],"tags":["tag1","tag2"],"address":"Exact street address, City, State ZIP (required for outings when known)","mapsQuery":"Official Venue Name, Full Street Address, City, State ZIP (required for outings)","websiteUrl":"Official https:// venue/event URL or null"}`,
     `Real nearby places grounding:`,
     JSON.stringify(nearbyPlacesSummary),
     `Candidate activity inspiration:`,
@@ -1644,14 +1650,14 @@ export async function rankRecommendations(
             });
           } else if (safeEntryWebsite) {
             mergedLinks = [
+              {
+                kind: "website",
+                label: locale === "ko" ? "웹사이트 보기" : "Visit Website",
+                url: safeEntryWebsite,
+              },
               ...(matchedCandidate.links ?? []).filter(
                 (l) => l.kind !== "website"
               ),
-              {
-                kind: "website",
-                label: locale === "ko" ? "웹사이트" : "Website",
-                url: safeEntryWebsite,
-              },
             ];
           }
 
@@ -1721,7 +1727,7 @@ export async function rankRecommendations(
           genLinks = [
             {
               kind: "website",
-              label: locale === "ko" ? "웹사이트" : "Website",
+              label: locale === "ko" ? "웹사이트 보기" : "Visit Website",
               url: safeWebsiteUrl,
             },
           ];

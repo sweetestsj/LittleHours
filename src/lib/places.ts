@@ -199,20 +199,56 @@ function sanitizePlaceUrl(url: string | null | undefined): string | null {
   }
 }
 
+function buildGooglePlaceIdMapsUrl(name: string, googlePlaceId: string): string {
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(name)}&query_place_id=${encodeURIComponent(googlePlaceId)}`;
+}
+
+function buildCoordinateAnchoredMapsUrl(
+  name: string,
+  address: string | null | undefined,
+  lat: number,
+  lng: number
+): string {
+  const placeLabel = address?.trim() ? `${name}, ${address.trim()}` : name;
+  return `https://www.google.com/maps/place/${encodeURIComponent(placeLabel)}/@${lat.toFixed(6)},${lng.toFixed(6)},17z`;
+}
+
 function buildDefaultMapsUrl(input: {
   name: string;
   address?: string | null;
+  googlePlaceId?: string;
   isMock?: boolean;
   locationLabel?: string;
   lat: number;
   lng: number;
 }): string {
-  const query = input.isMock
-    ? `${input.name} near ${input.locationLabel?.trim() || `${input.lat.toFixed(3)},${input.lng.toFixed(3)}`}`
-    : input.address
-      ? `${input.name} ${input.address}`
-      : input.name;
-  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+  const placeId = input.googlePlaceId?.trim();
+  const isMock = input.isMock || Boolean(placeId?.startsWith("mock:"));
+
+  if (isMock) {
+    const query = `${input.name} near ${input.locationLabel?.trim() || `${input.lat.toFixed(3)},${input.lng.toFixed(3)}`}`;
+    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+  }
+
+  if (placeId?.startsWith("osm:")) {
+    return buildCoordinateAnchoredMapsUrl(
+      input.name,
+      input.address,
+      input.lat,
+      input.lng
+    );
+  }
+
+  if (placeId) {
+    return buildGooglePlaceIdMapsUrl(input.name, placeId);
+  }
+
+  return buildCoordinateAnchoredMapsUrl(
+    input.name,
+    input.address,
+    input.lat,
+    input.lng
+  );
 }
 
 function extractUrlsFromRawPayload(row: PlaceCache): {
@@ -257,6 +293,7 @@ function extractUrlsFromRawPayload(row: PlaceCache): {
       buildDefaultMapsUrl({
         name: row.name,
         address: row.address,
+        googlePlaceId: row.googlePlaceId,
         isMock,
         locationLabel,
         lat: row.lat,
@@ -507,6 +544,7 @@ async function fetchGooglePlacesForCategory(
         buildDefaultMapsUrl({
           name,
           address,
+          googlePlaceId: id,
           lat: pLat,
           lng: pLng,
         });
@@ -695,15 +733,17 @@ async function fetchOsmOverpassPlaces(
 
       const address = buildOsmAddress(tags);
       const websiteUrl = sanitizePlaceUrl(tags.website ?? tags["contact:website"]);
+      const googlePlaceId = `osm:${elType}:${elId}`;
       const mapsUrl = buildDefaultMapsUrl({
         name,
         address,
+        googlePlaceId,
         lat: pLat,
         lng: pLng,
       });
 
       const candidate: NormalizedPlaceCandidate = {
-        googlePlaceId: `osm:${elType}:${elId}`,
+        googlePlaceId,
         category,
         name,
         address,
