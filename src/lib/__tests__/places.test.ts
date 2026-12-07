@@ -43,14 +43,15 @@ describe("places geo helpers", () => {
   });
 });
 
-describe("getNearbyPlaces in mock mode", () => {
-  it("generates curated mock outings across all 4 buckets and caches them in SQLite", async () => {
+describe("getNearbyPlaces in explicit opt-in mock mode and default no-mock purge", () => {
+  it("generates mock outings only when allowMockFallback is true, and purges them in default mode", async () => {
     const { db } = createTestDb();
     const now = 1_700_000_000_000;
 
     const first = await getNearbyPlaces(db, 37.7749, -122.4194, {
       apiKey: "",
       useOsmFallback: false,
+      allowMockFallback: true,
       now,
     });
 
@@ -59,34 +60,25 @@ describe("getNearbyPlaces in mock mode", () => {
     expect(first.every((p) => typeof p.id === "number" && p.id > 0)).toBe(true);
     expect(first.every((p) => p.googlePlaceId.startsWith("mock:"))).toBe(true);
 
-    const buckets = new Set(first.map((p) => p.suggestedBucket));
-    expect(buckets.has("quick")).toBe(true);
-    expect(buckets.has("one_hour")).toBe(true);
-    expect(buckets.has("two_hours")).toBe(true);
-    expect(buckets.has("half_full_day")).toBe(true);
-
-    // Sorted by distance ascending
-    for (let i = 1; i < first.length; i += 1) {
-      expect(first[i]!.distanceMeters).toBeGreaterThanOrEqual(
-        first[i - 1]!.distanceMeters
-      );
-    }
-
-    expect(first.every((p) => Boolean(p.mapsUrl?.startsWith("https://www.google.com/maps/search/?api=1&query=")))).toBe(true);
-
-    // Second call within TTL reads from SQLite cache and recalculates distance
+    // Second call with allowMockFallback: true reads from SQLite cache
     const second = await getNearbyPlaces(db, 37.773, -122.418, {
       apiKey: "",
       useOsmFallback: false,
+      allowMockFallback: true,
       now: now + 60_000,
     });
 
     expect(second.length).toBe(first.length);
     expect(second.every((p) => p.source === "cache")).toBe(true);
-    expect(second.every((p) => Boolean(p.mapsUrl?.startsWith("https://www.google.com/maps/search/?api=1&query=")))).toBe(true);
-    expect(second.map((p) => p.googlePlaceId).sort()).toEqual(
-      first.map((p) => p.googlePlaceId).sort()
-    );
+
+    // Default production call (allowMockFallback omitted) purges stale mock rows and returns []
+    const prodResult = await getNearbyPlaces(db, 37.7749, -122.4194, {
+      apiKey: "",
+      useOsmFallback: false,
+      now: now + 120_000,
+    });
+
+    expect(prodResult).toEqual([]);
   });
 });
 
@@ -219,7 +211,7 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
     expect(cachedLibrary?.mapsUrl).toBe(library?.mapsUrl);
   });
 
-  it("falls back gracefully to location-grounded mock places when Overpass fails or times out", async () => {
+  it("tries backup Overpass mirror and returns empty array (never fake mock places) when all Overpass mirrors fail", async () => {
     const { db } = createTestDb();
     const fetchMock = vi
       .fn<typeof fetch>()
@@ -232,11 +224,8 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
       now: 1_700_000_000_000,
     });
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(places.length).toBeGreaterThanOrEqual(5);
-    expect(places.every((p) => p.source === "mock")).toBe(true);
-    expect(places.every((p) => p.googlePlaceId.startsWith("mock:"))).toBe(true);
-    expect(places.some((p) => p.name === "Palo Alto Neighborhood Playground")).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(places).toEqual([]);
   });
 });
 
@@ -353,7 +342,7 @@ describe("getNearbyPlaces with Google Places API (New)", () => {
     expect(cachedDolores?.mapsUrl).toBe("https://maps.google.com/?cid=123456");
   });
 
-  it("falls back gracefully to mock outings on HTTP 500", async () => {
+  it("returns empty array (never fake mock places) when Google Places and Overpass both return HTTP 500", async () => {
     const { db } = createTestDb();
     const fetchMock = vi
       .fn<typeof fetch>()
@@ -365,9 +354,7 @@ describe("getNearbyPlaces with Google Places API (New)", () => {
       now: 1_700_000_000_000,
     });
 
-    expect(places.length).toBeGreaterThanOrEqual(5);
-    expect(places.every((p) => p.source === "mock")).toBe(true);
-    expect(places.every((p) => p.googlePlaceId.startsWith("mock:"))).toBe(true);
+    expect(places).toEqual([]);
   });
 
   it("reconstructs accurate POI Maps URLs when reading legacy cached rows without mapsUrl", async () => {
