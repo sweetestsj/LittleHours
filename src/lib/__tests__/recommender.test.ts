@@ -615,7 +615,7 @@ describe("rankRecommendations (OpenAI-compatible LLM provider + fallback)", () =
 });
 
 describe("rankRecommendations (Gemini auto-detection + Korean localization)", () => {
-  it("auto-detects GEMINI_API_KEY, calls gemini-2.5-flash, and merges Korean title/description/whyItFits", async () => {
+  it("auto-detects GEMINI_API_KEY, calls gemini-3.5-flash-lite, and merges Korean title/description/whyItFits", async () => {
     const { db, sqlite } = createDatabase(":memory:");
     const prevGeminiKey = process.env.GEMINI_API_KEY;
     const prevGoogleKey = process.env.GOOGLE_API_KEY;
@@ -685,13 +685,13 @@ describe("rankRecommendations (Gemini auto-detection + Korean localization)", ()
       expect(mockedFetch).toHaveBeenCalledTimes(1);
       const [calledUrl, calledInit] = mockedFetch.mock.calls[0];
       expect(String(calledUrl)).toContain(
-        "/models/gemini-2.5-flash:generateContent?key=test-gemini-secret-key"
+        "/models/gemini-3.5-flash-lite:generateContent?key=test-gemini-secret-key"
       );
       const requestBody = String(calledInit?.body ?? "");
       expect(requestBody).toContain("강남구, 서울");
       expect(requestBody).toContain("Locale: ko");
 
-      expect(result.provider).toBe("gemini:gemini-2.5-flash");
+      expect(result.provider).toBe("gemini:gemini-3.5-flash-lite");
       expect(result.providerNote).toBeNull();
       expect(result.buckets.quick[0].id).toBe(`activity:${sinkWater.id}`);
       expect(result.buckets.quick[0].title).toBe("싱크대 따뜻한 물 붓기 놀이");
@@ -898,7 +898,7 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
         llmConfig: {
           provider: "gemini",
           apiKey: "test-gemini-key",
-          model: "gemini-2.5-flash",
+          model: "gemini-3.5-flash-lite",
         },
         fetchImpl: mockedFetch,
       });
@@ -917,7 +917,7 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
       expect(promptText).toContain("Sink Water Pouring Station");
       expect(promptText).toContain("Old Playground Walk");
 
-      expect(result.provider).toBe("gemini:gemini-2.5-flash");
+      expect(result.provider).toBe("gemini:gemini-3.5-flash-lite");
 
       // Brand-new custom idea in quick bucket
       const quickTop = result.buckets.quick[0]!;
@@ -961,7 +961,7 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
 
       const mockedFetch = vi.fn<typeof fetch>().mockImplementation(async (input) => {
         const url = String(input);
-        if (url.includes("gemini-2.5-flash:generateContent")) {
+        if (url.includes("gemini-3.5-flash-lite:generateContent")) {
           return new Response(
             JSON.stringify({ error: { message: "Model not found" } }),
             { status: 404 }
