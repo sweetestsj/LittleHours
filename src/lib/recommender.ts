@@ -1058,14 +1058,16 @@ export function clearGeminiModelCache(): void {
   cachedGeminiModel = null;
 }
 
+export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+
 const PREFERRED_GEMINI_FLASH_MODELS = [
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-flash-latest",
+  "gemini-3.5-flash-lite",
+  "gemini-3.5-flash",
+  "gemini-3-flash",
   "gemini-3-flash-preview",
-  "gemini-2.0-flash",
-  "gemini-2.0-flash-lite",
-  "gemini-1.5-flash",
+  "gemini-flash-latest",
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
 ];
 
 async function discoverGeminiFlashModel(
@@ -1137,7 +1139,7 @@ async function callLlmProvider(
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 16000);
+  const timeout = setTimeout(() => controller.abort(), 25000);
 
   try {
     if (provider === "openai") {
@@ -1226,7 +1228,7 @@ async function callLlmProvider(
       config.baseUrl?.trim() || "https://generativelanguage.googleapis.com/v1beta"
     ).replace(/\/$/, "");
     const requestedModel =
-      config.model?.trim() || getCachedGeminiModel() || "gemini-2.5-flash";
+      config.model?.trim() || getCachedGeminiModel() || DEFAULT_GEMINI_MODEL;
 
     const tryGeminiModel = async (
       candidateModel: string
@@ -1289,10 +1291,10 @@ async function callLlmProvider(
         new Set(
           [
             discovered,
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
             "gemini-flash-latest",
             "gemini-2.5-flash-lite",
-            "gemini-2.0-flash",
-            "gemini-1.5-flash",
           ].filter(
             (m): m is string => Boolean(m) && m !== requestedModel
           )
@@ -1360,7 +1362,7 @@ function resolveLlmConfig(llmConfig?: LlmConfig): ResolvedLlm {
       return {
         provider: "gemini",
         apiKey: geminiKey,
-        model: modelOverride || "gemini-2.5-flash",
+        model: modelOverride || DEFAULT_GEMINI_MODEL,
         baseUrl,
       };
     }
@@ -1389,7 +1391,7 @@ function resolveLlmConfig(llmConfig?: LlmConfig): ResolvedLlm {
     return {
       provider: "gemini",
       apiKey,
-      model: modelOverride || "gemini-2.5-flash",
+      model: modelOverride || DEFAULT_GEMINI_MODEL,
       baseUrl,
     };
   }

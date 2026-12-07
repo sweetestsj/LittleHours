@@ -10,9 +10,21 @@ export function PwaRegister() {
 
     let isMounted = true;
 
-    const register = async () => {
+    const syncServiceWorker = async () => {
       try {
         if (!isMounted) return;
+        const isLocalDev =
+          window.location.hostname === "localhost" ||
+          window.location.hostname === "127.0.0.1";
+
+        if (isLocalDev) {
+          // Unregister any old dev service workers so Next.js dev chunks never go stale
+          const registrations =
+            await navigator.serviceWorker.getRegistrations();
+          await Promise.all(registrations.map((reg) => reg.unregister()));
+          return;
+        }
+
         await navigator.serviceWorker.register("/sw.js", {
           scope: "/",
         });
@@ -21,7 +33,7 @@ export function PwaRegister() {
       }
     };
 
-    register();
+    void syncServiceWorker();
 
     return () => {
       isMounted = false;

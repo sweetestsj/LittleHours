@@ -1,4 +1,4 @@
-const CACHE_NAME = "littlehours-shell-v1";
+const CACHE_NAME = "littlehours-shell-v2";
 const PRECACHE_URLS = [
   "/offline",
   "/icons/icon-192.png",
@@ -43,6 +43,13 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Never intercept Next.js dev chunks on localhost/127.0.0.1
+  const isLocalhost =
+    url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (isLocalhost && url.pathname.startsWith("/_next/")) {
+    return;
+  }
+
   // Navigation requests: network-first with fallback to /offline
   if (request.mode === "navigate") {
     event.respondWith(
@@ -63,7 +70,7 @@ self.addEventListener("fetch", (event) => {
   // Static assets: stale-while-revalidate
   if (
     url.pathname.startsWith("/icons/") ||
-    url.pathname.startsWith("/_next/static/")
+    (!isLocalhost && url.pathname.startsWith("/_next/static/"))
   ) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
