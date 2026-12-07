@@ -1,10 +1,13 @@
-import { and, eq, gt } from "drizzle-orm";
+import { and, eq, gt, like } from "drizzle-orm";
 import type { AppDatabase } from "@/db";
 import { placesCache, type PlaceCache, type TimeBucket } from "@/db/schema";
 import { PLACE_CATEGORIES, type LocalPlace, type PlaceCategory } from "@/lib/types";
 
 const GOOGLE_PLACES_NEARBY_URL = "https://places.googleapis.com/v1/places:searchNearby";
-const OVERPASS_API_URL = "https://overpass-api.de/api/interpreter";
+const OVERPASS_API_URLS = [
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+] as const;
 const OSM_USER_AGENT = "LittleHours/0.1 (parent-helper-pwa)";
 const GOOGLE_PLACES_FIELD_MASK = [
   "places.id",
@@ -21,7 +24,7 @@ const GOOGLE_PLACES_FIELD_MASK = [
 
 const PLACES_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const PLACES_TIMEOUT_MS = 5_000;
-const OVERPASS_TIMEOUT_MS = 4_500;
+const OVERPASS_TIMEOUT_MS = 7_000;
 const MAX_OSM_PLACES = 12;
 const MAX_OSM_PER_CATEGORY_FIRST_PASS = 3;
 const EARTH_RADIUS_METERS = 6_371_000;
@@ -658,11 +661,8 @@ async function fetchOsmOverpassPlaces(
   lng: number,
   fetchImpl: typeof fetch
 ): Promise<NormalizedPlaceCandidate[]> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), OVERPASS_TIMEOUT_MS);
-
   const overpassQuery = [
-    "[out:json][timeout:4];",
+    "[out:json][timeout:6];",
     "(",
     `  nwr["leisure"="playground"]["name"](around:3000,${lat},${lng});`,
     `  nwr["leisure"="park"]["name"](around:3500,${lat},${lng});`,
@@ -672,23 +672,38 @@ async function fetchOsmOverpassPlaces(
     "out center 40;",
   ].join("\n");
 
-  try {
-    const response = await fetchImpl(OVERPASS_API_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": OSM_USER_AGENT,
-        Accept: "application/json",
-      },
-      body: new URLSearchParams({ data: overpassQuery }).toString(),
-      signal: controller.signal,
-    });
+  let data: OverpassResponse | null = null;
+  for (const endpoint of OVERPASS_API_URLS) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), OVERPASS_TIMEOUT_MS);
+    try {
+      const response = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "User-Agent": OSM_USER_AGENT,
+          Accept: "application/json",
+        },
+        body: new URLSearchParams({ data: overpassQuery }).toString(),
+        signal: controller.signal,
+      });
 
-    if (!response.ok) {
-      return [];
+      if (response.ok) {
+        data = (await response.json()) as OverpassResponse;
+        break;
+      }
+    } catch {
+      // try next Overpass mirror
+    } finally {
+      clearTimeout(timeoutId);
     }
+  }
 
-    const data = (await response.json()) as OverpassResponse;
+  if (!data) {
+    return [];
+  }
+
+  try {
     const elements = Array.isArray(data.elements) ? data.elements : [];
 
     const byName = new Map<
@@ -768,8 +783,6 @@ async function fetchOsmOverpassPlaces(
     return selectDiverseOsmCandidates(Array.from(byName.values()));
   } catch {
     return [];
-  } finally {
-    clearTimeout(timeoutId);
   }
 }
 
@@ -852,11 +865,20 @@ export async function getNearbyPlaces(
     now?: number;
     forceRefresh?: boolean;
     useOsmFallback?: boolean;
+    allowMockFallback?: boolean;
     locationLabel?: string;
   }
 ): Promise<LocalPlace[]> {
   const now = options?.now ?? Date.now();
   const areaKey = computeAreaKey(lat, lng);
+  const allowMockFallback = options?.allowMockFallback === true;
+
+  if (!allowMockFallback) {
+    // Purge any previously cached fake mock places so they never pollute real recommendations
+    db.delete(placesCache)
+      .where(like(placesCache.googlePlaceId, "mock:%"))
+      .run();
+  }
 
   if (!options?.forceRefresh) {
     const cachedRows = db
@@ -915,6 +937,10 @@ export async function getNearbyPlaces(
     if (osmCandidates.length > 0) {
       return upsertCachedPlaces(db, areaKey, lat, lng, osmCandidates, now, "osm");
     }
+  }
+
+  if (!allowMockFallback) {
+    return [];
   }
 
   const mockCandidates = buildMockPlaces(lat, lng, areaKey, options?.locationLabel);
