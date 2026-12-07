@@ -922,6 +922,98 @@ function stripJsonCodeFences(raw: string): string {
   return fenceMatch ? fenceMatch[1].trim() : trimmed;
 }
 
+/**
+ * Parses LLM JSON output, recovering complete bucket item objects if the
+ * response was truncated mid-string near the end of the output token budget.
+ */
+export function parseLlmBucketsJson(rawText: string): unknown {
+  const cleaned = stripJsonCodeFences(rawText);
+  try {
+    return JSON.parse(cleaned);
+  } catch (originalError) {
+    const recovered: Record<TimeBucket, unknown[]> = {
+      quick: [],
+      one_hour: [],
+      two_hours: [],
+      half_full_day: [],
+    };
+    let totalRecovered = 0;
+
+    for (const bucket of TIME_BUCKETS) {
+      const keyMatch = new RegExp(`"${bucket}"\\s*:\\s*\\[`).exec(cleaned);
+      if (!keyMatch) continue;
+      let i = keyMatch.index + keyMatch[0].length;
+      while (i < cleaned.length) {
+        // Skip whitespace and commas
+        while (
+          i < cleaned.length &&
+          (cleaned[i] === " " ||
+            cleaned[i] === "\n" ||
+            cleaned[i] === "\r" ||
+            cleaned[i] === "\t" ||
+            cleaned[i] === ",")
+        ) {
+          i += 1;
+        }
+        if (i >= cleaned.length || cleaned[i] === "]") break;
+        if (cleaned[i] !== "{") break;
+
+        // Scan balanced object literal respecting JSON strings & escapes
+        const start = i;
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        let closed = false;
+
+        for (; i < cleaned.length; i += 1) {
+          const ch = cleaned[i];
+          if (inString) {
+            if (escaped) {
+              escaped = false;
+            } else if (ch === "\\") {
+              escaped = true;
+            } else if (ch === '"') {
+              inString = false;
+            }
+            continue;
+          }
+          if (ch === '"') {
+            inString = true;
+          } else if (ch === "{") {
+            depth += 1;
+          } else if (ch === "}") {
+            depth -= 1;
+            if (depth === 0) {
+              closed = true;
+              i += 1;
+              break;
+            }
+          }
+        }
+
+        if (!closed) break;
+        const slice = cleaned.slice(start, i);
+        try {
+          const obj: unknown = JSON.parse(slice);
+          recovered[bucket].push(obj);
+          totalRecovered += 1;
+        } catch {
+          break;
+        }
+      }
+    }
+
+    if (totalRecovered > 0) {
+      console.warn(
+        `[LittleHours LLM] Recovered ${totalRecovered} complete items from truncated JSON response`
+      );
+      return { buckets: recovered };
+    }
+
+    throw originalError;
+  }
+}
+
 function buildLlmPrompt(
   input: RankRecommendationsInput,
   candidatePoolByBucket: Record<TimeBucket, RecommendationItem[]>,
@@ -989,8 +1081,8 @@ function buildLlmPrompt(
     .slice(0, 40);
 
   const mixInstruction = outingsImpractical
-    ? `Mix requirement: Because indoor-only or rainy + no-car constraints apply, prioritize creative, concrete at-home ideas ("sourceType":"custom") and only include an indoor local outing if genuinely practical.`
-    : `Mix requirement: In EACH of the 4 buckets (quick, one_hour, two_hours, half_full_day), include a practical mix of up to 4 items with at least 1 inventive at-home idea ("sourceType":"custom") AND at least 1 real local outing ("sourceType":"place") tailored to ${locationLabel}.`;
+    ? `Mix requirement: Because indoor-only or rainy + no-car constraints apply, prioritize 3 creative, concrete at-home ideas ("sourceType":"custom") per bucket and only include an indoor local outing if genuinely practical.`
+    : `Mix requirement: In EACH of the 4 buckets (quick, one_hour, two_hours, half_full_day), return 3 punchy items with at least 1 inventive at-home idea ("sourceType":"custom") AND at least 1 real local outing ("sourceType":"place") tailored to ${locationLabel}. Keep each description concise (1–2 short sentences, under 180 chars) and each whyItFits under 120 chars.`;
 
   const languageInstructions = isKorean
     ? [
@@ -1251,7 +1343,7 @@ async function callLlmProvider(
             contents: [{ role: "user", parts: [{ text: prompt }] }],
             generationConfig: {
               temperature: 0.75,
-              maxOutputTokens: 3200,
+              maxOutputTokens: 8192,
               responseMimeType: "application/json",
             },
           }),
@@ -1576,8 +1668,7 @@ export async function rankRecommendations(
       resolvedLlm.provider === "gemini"
         ? `gemini:${actualModel}`
         : resolvedLlm.provider;
-    const cleaned = stripJsonCodeFences(rawText);
-    const parsedJson: unknown = JSON.parse(cleaned);
+    const parsedJson: unknown = parseLlmBucketsJson(rawText);
     const validated = llmResponseSchema.safeParse(parsedJson);
 
     if (!validated.success) {
