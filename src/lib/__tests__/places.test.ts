@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDatabase, type DatabaseHandle } from "@/db";
+import { placesCache } from "@/db/schema";
 import {
   computeAreaKey,
   formatDistanceLabel,
@@ -169,7 +170,11 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
     expect(first).toHaveLength(3);
     expect(first.every((p) => p.source === "osm")).toBe(true);
     expect(first.every((p) => p.googlePlaceId.startsWith("osm:"))).toBe(true);
-    expect(first.every((p) => Boolean(p.mapsUrl?.startsWith("https://www.google.com/maps/search/?api=1&query=")))).toBe(true);
+    expect(
+      first.every((p) =>
+        Boolean(p.mapsUrl?.startsWith("https://www.google.com/maps/place/"))
+      )
+    ).toBe(true);
     expect(first.map((p) => p.name)).toContain("Heritage Park Playground");
     expect(first.map((p) => p.name)).toContain("Rinconada Park");
     expect(first.map((p) => p.name)).toContain("Palo Alto Children's Library");
@@ -177,12 +182,19 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
     const library = first.find((p) => p.category === "library");
     expect(library?.address).toBe("1276 Harriet St");
     expect(library?.websiteUrl).toBe("https://library.cityofpaloalto.org/");
+    expect(library?.mapsUrl).toBe(
+      `https://www.google.com/maps/place/${encodeURIComponent("Palo Alto Children's Library, 1276 Harriet St")}/@37.446000,-122.141000,17z`
+    );
 
     const park = first.find((p) => p.category === "park");
     expect(park?.websiteUrl).toBe("https://www.cityofpaloalto.org/parks/rinconada");
+    expect(park?.mapsUrl).toBe(
+      `https://www.google.com/maps/place/${encodeURIComponent("Rinconada Park")}/@37.445000,-122.145000,17z`
+    );
 
     const playground = first.find((p) => p.category === "playground");
     expect(playground?.websiteUrl).toBeNull();
+    expect(playground?.mapsUrl).toContain("/@37.443000,-122.142000,17z");
 
     // Verify Overpass request
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -308,7 +320,11 @@ describe("getNearbyPlaces with Google Places API (New)", () => {
 
     const sfpl = first.find((p) => p.googlePlaceId === "ChIJ_library_1");
     expect(sfpl?.websiteUrl).toBe("https://sfpl.org/locations/main-library");
-    expect(sfpl?.mapsUrl).toContain("https://www.google.com/maps/search/?api=1&query=");
+    expect(sfpl?.mapsUrl).toBe(
+      new URL(
+        `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent("SF Public Library — Main Children's Center")}&query_place_id=ChIJ_library_1`
+      ).toString()
+    );
 
     // Verify headers sent to Google Places API (New)
     expect(fetchMock).toHaveBeenCalledTimes(5);
@@ -352,5 +368,74 @@ describe("getNearbyPlaces with Google Places API (New)", () => {
     expect(places.length).toBeGreaterThanOrEqual(5);
     expect(places.every((p) => p.source === "mock")).toBe(true);
     expect(places.every((p) => p.googlePlaceId.startsWith("mock:"))).toBe(true);
+  });
+
+  it("reconstructs accurate POI Maps URLs when reading legacy cached rows without mapsUrl", async () => {
+    const { db } = createTestDb();
+    const now = 1_700_000_000_000;
+    const areaKey = computeAreaKey(32.9546, -97.015);
+
+    db.insert(placesCache)
+      .values([
+        {
+          areaKey,
+          category: "library",
+          googlePlaceId: "ChIJ_cozby_legacy",
+          name: "Cozby Library and Community Commons",
+          address: "177 N Heartz Rd, Coppell, TX 75019",
+          lat: 32.9551,
+          lng: -97.0082,
+          rating: 4.8,
+          userRatingCount: 310,
+          openingHoursJson: null,
+          isOpenNow: true,
+          distanceMeters: 640,
+          rawPayloadJson: JSON.stringify({
+            websiteUri: "https://www.coppelltx.gov/196/Library",
+          }),
+          fetchedAt: now - 10_000,
+          expiresAt: now + 60_000,
+        },
+        {
+          areaKey,
+          category: "park",
+          googlePlaceId: "osm:way:998877",
+          name: "Andrew Brown Park East",
+          address: "260 Parkway Blvd, Coppell, TX 75019",
+          lat: 32.9612,
+          lng: -97.0045,
+          rating: null,
+          userRatingCount: null,
+          openingHoursJson: null,
+          isOpenNow: null,
+          distanceMeters: 1200,
+          rawPayloadJson: JSON.stringify({
+            type: "way",
+            id: 998877,
+          }),
+          fetchedAt: now - 10_000,
+          expiresAt: now + 60_000,
+        },
+      ])
+      .run();
+
+    const cached = await getNearbyPlaces(db, 32.9546, -97.015, {
+      apiKey: "",
+      now,
+    });
+
+    expect(cached).toHaveLength(2);
+    expect(cached.every((p) => p.source === "cache")).toBe(true);
+
+    const cozby = cached.find((p) => p.googlePlaceId === "ChIJ_cozby_legacy");
+    expect(cozby?.websiteUrl).toBe("https://www.coppelltx.gov/196/Library");
+    expect(cozby?.mapsUrl).toBe(
+      `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent("Cozby Library and Community Commons")}&query_place_id=ChIJ_cozby_legacy`
+    );
+
+    const park = cached.find((p) => p.googlePlaceId === "osm:way:998877");
+    expect(park?.mapsUrl).toBe(
+      `https://www.google.com/maps/place/${encodeURIComponent("Andrew Brown Park East, 260 Parkway Blvd, Coppell, TX 75019")}/@32.961200,-97.004500,17z`
+    );
   });
 });

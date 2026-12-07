@@ -732,28 +732,27 @@ describe("URL sanitization & clickable place links", () => {
     expect(sanitizeExternalUrl(null)).toBeNull();
   });
 
-  it("builds Maps, Website (when valid), and Hours & Info links in en and ko", () => {
+  it("prioritizes Website first (then Directions), and falls back to Events & Hours + Directions when website is missing", () => {
     const enLinks = buildPlaceLinks({
       name: "Palo Alto Junior Museum & Zoo",
+      address: "1451 Middlefield Rd, Palo Alto, CA",
       mapsQuery: "Palo Alto Junior Museum & Zoo, Palo Alto, CA",
       websiteUrl: "https://www.cityofpaloalto.org/jmz",
       locationLabel: "Palo Alto, CA",
       locale: "en",
     });
 
-    expect(enLinks.map((l) => l.kind)).toEqual(["maps", "website", "search"]);
+    expect(enLinks.map((l) => l.kind)).toEqual(["website", "maps"]);
     expect(enLinks[0]).toEqual({
-      kind: "maps",
-      label: "Maps",
-      url: "https://www.google.com/maps/search/?api=1&query=Palo%20Alto%20Junior%20Museum%20%26%20Zoo%2C%20Palo%20Alto%2C%20CA",
-    });
-    expect(enLinks[1]).toEqual({
       kind: "website",
-      label: "Website",
+      label: "Visit Website",
       url: "https://www.cityofpaloalto.org/jmz",
     });
-    expect(enLinks[2]?.label).toBe("Hours & Info");
-    expect(enLinks[2]?.url).toContain("https://www.google.com/search?q=");
+    expect(enLinks[1]).toEqual({
+      kind: "maps",
+      label: "Directions",
+      url: `https://www.google.com/maps/place/${encodeURIComponent("Palo Alto Junior Museum & Zoo, 1451 Middlefield Rd, Palo Alto, CA")}`,
+    });
 
     const koLinks = buildPlaceLinks({
       name: "서울숲",
@@ -762,19 +761,25 @@ describe("URL sanitization & clickable place links", () => {
       locale: "ko",
     });
 
-    expect(koLinks.map((l) => l.kind)).toEqual(["maps", "search"]);
-    expect(koLinks[0]?.label).toBe("지도");
-    expect(koLinks[1]?.label).toBe("정보 검색");
+    expect(koLinks.map((l) => l.kind)).toEqual(["search", "maps"]);
+    expect(koLinks[0]?.label).toBe("일정·운영시간");
+    expect(koLinks[0]?.url).toContain("https://www.google.com/search?q=");
+    expect(koLinks[0]?.url).toContain("hours%20events");
+    expect(koLinks[1]).toEqual({
+      kind: "maps",
+      label: "길찾기",
+      url: `https://www.google.com/maps/place/${encodeURIComponent("서울숲, 성동구, 서울")}`,
+    });
   });
 
-  it("attaches clickable Maps links to deterministic fallback place cards", async () => {
+  it("attaches Website-first or Events & Hours + Directions links to deterministic fallback place cards", async () => {
     const { db, sqlite } = createDatabase(":memory:");
     try {
       seedDatabase(db);
       const allActivities = db.select().from(activities).all();
       const places = makeSamplePlaces().map((p) => ({
         ...p,
-        mapsUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(p.name)}`,
+        mapsUrl: `https://www.google.com/maps/place/${encodeURIComponent(p.name)}`,
         websiteUrl:
           p.googlePlaceId === "place_walkable_library"
             ? "https://sfpl.org"
@@ -798,8 +803,11 @@ describe("URL sanitization & clickable place links", () => {
       expect(placeCards.length).toBeGreaterThan(0);
       for (const card of placeCards) {
         expect(card.links).toBeDefined();
-        expect(card.links!.some((l) => l.kind === "maps")).toBe(true);
-        expect(card.links!.some((l) => l.kind === "search")).toBe(true);
+        if (card.id === "place:place_walkable_library") {
+          expect(card.links!.map((l) => l.kind)).toEqual(["website", "maps"]);
+        } else {
+          expect(card.links!.map((l) => l.kind)).toEqual(["search", "maps"]);
+        }
       }
     } finally {
       sqlite.close();
@@ -916,6 +924,8 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
       expect(promptText).toContain("Avoid repeating these recently shown ideas:");
       expect(promptText).toContain("Sink Water Pouring Station");
       expect(promptText).toContain("Old Playground Walk");
+      expect(promptText).toContain("exact official venue name + full street address");
+      expect(promptText).toContain('real official "websiteUrl"');
 
       expect(result.provider).toBe("gemini:gemini-3.5-flash-lite");
 
@@ -927,23 +937,30 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
       expect(quickTop.placeCacheId).toBeNull();
       expect(quickTop.title).toBe("Muffin-Tin Color Pom-Pom Rescue");
 
-      // Brand-new locally-grounded place with valid website + maps + search links
+      // Brand-new locally-grounded place with Website-first + /maps/place/ POI link
       const jmz = result.buckets.two_hours[0]!;
       expect(jmz.id).toBe("gen:two_hours:0");
       expect(jmz.sourceType).toBe("place");
-      expect(jmz.links?.map((l) => l.kind)).toEqual(["maps", "website", "search"]);
-      expect(jmz.links?.find((l) => l.kind === "website")?.url).toBe(
-        "https://www.cityofpaloalto.org/jmz"
-      );
-      expect(jmz.links?.find((l) => l.kind === "maps")?.url).toContain(
-        "Palo%20Alto%20Junior%20Museum"
-      );
+      expect(jmz.links?.map((l) => l.kind)).toEqual(["website", "maps"]);
+      expect(jmz.links?.[0]).toEqual({
+        kind: "website",
+        label: "Visit Website",
+        url: "https://www.cityofpaloalto.org/jmz",
+      });
+      expect(jmz.links?.[1]).toEqual({
+        kind: "maps",
+        label: "Directions",
+        url: `https://www.google.com/maps/place/${encodeURIComponent("Palo Alto Junior Museum & Zoo, 1451 Middlefield Rd, Palo Alto, CA")}`,
+      });
 
-      // Brand-new place with unsafe javascript: websiteUrl -> stripped cleanly!
+      // Brand-new place with unsafe javascript: websiteUrl -> stripped cleanly, falls back to [search, maps]!
       const rinconada = result.buckets.two_hours[1]!;
       expect(rinconada.id).toBe("gen:two_hours:1");
       expect(rinconada.sourceType).toBe("place");
-      expect(rinconada.links?.map((l) => l.kind)).toEqual(["maps", "search"]);
+      expect(rinconada.links?.map((l) => l.kind)).toEqual(["search", "maps"]);
+      expect(rinconada.links?.[1]?.url).toBe(
+        `https://www.google.com/maps/place/${encodeURIComponent("Rinconada Park, Palo Alto, CA")}`
+      );
       expect(
         rinconada.links?.some((l) => l.url.toLowerCase().includes("javascript:"))
       ).toBe(false);
