@@ -5,10 +5,15 @@ import { getDb, type AppDatabase } from "@/db";
 import { activities, children, recommendationSessions, type Child } from "@/db/schema";
 import { seedDatabase } from "@/db/seed";
 import { calculateAgeInMonths, formatAgeLabel } from "@/lib/age";
+import { reverseGeocode } from "@/lib/geocode";
 import { getLearningSignals } from "@/lib/learning";
 import { getNearbyPlaces } from "@/lib/places";
 import { rankRecommendations } from "@/lib/recommender";
-import type { ChildProfileView, RecommendationResponse } from "@/lib/types";
+import type {
+  ChildProfileView,
+  Locale,
+  RecommendationResponse,
+} from "@/lib/types";
 import { fetchWeather, getTimeOfDay } from "@/lib/weather";
 
 export const dynamic = "force-dynamic";
@@ -23,6 +28,10 @@ const recommendationInputSchema = z.object({
   city: z.string().trim().min(1).max(120).optional(),
   childId: z.number().int().positive().optional(),
   refinementPrompt: z.string().trim().max(500).optional().nullable(),
+  locale: z.enum(["en", "ko"]).optional().default("en"),
+  excludeIds: z.array(z.string().min(1).max(200)).max(60).optional(),
+  refreshNonce: z.number().int().min(0).optional(),
+  forceRefresh: z.boolean().optional(),
 });
 
 function parseOptionalNumber(raw: string | null): number | undefined {
@@ -58,15 +67,31 @@ async function handleRecommendations(
     );
   }
 
+  const locale: Locale = parsedInput.locale ?? "en";
+  const hasExplicitCoords =
+    parsedInput.lat !== undefined && parsedInput.lng !== undefined;
   const lat =
     parsedInput.lat ?? (Number.isFinite(DEFAULT_LAT) ? DEFAULT_LAT : 37.7749);
   const lng =
     parsedInput.lng ?? (Number.isFinite(DEFAULT_LNG) ? DEFAULT_LNG : -122.4194);
-  const locationLabel =
-    parsedInput.city ??
-    (parsedInput.lat !== undefined && parsedInput.lng !== undefined
-      ? "Near you"
-      : DEFAULT_CITY);
+  const rawCity = parsedInput.city?.trim();
+  const needsReverseGeocode =
+    hasExplicitCoords && (!rawCity || /^nearby$/i.test(rawCity));
+
+  const weatherPromise = fetchWeather(lat, lng);
+
+  let locationLabel: string;
+  if (needsReverseGeocode) {
+    const geocoded = await reverseGeocode(lat, lng, { locale }).catch(
+      () => null
+    );
+    locationLabel = geocoded ?? (locale === "ko" ? "내 주변" : "Near you");
+  } else if (rawCity) {
+    locationLabel = rawCity;
+  } else {
+    locationLabel = DEFAULT_CITY;
+  }
+
   const refinementPrompt = parsedInput.refinementPrompt?.trim() || null;
 
   const ageMonths = calculateAgeInMonths(child.birthdate);
@@ -80,8 +105,11 @@ async function handleRecommendations(
   };
 
   const [weather, places] = await Promise.all([
-    fetchWeather(lat, lng),
-    getNearbyPlaces(db, lat, lng),
+    weatherPromise,
+    getNearbyPlaces(db, lat, lng, {
+      forceRefresh: parsedInput.forceRefresh,
+      locationLabel,
+    }),
   ]);
 
   const timeContext = getTimeOfDay();
@@ -93,7 +121,7 @@ async function handleRecommendations(
 
   const learning = getLearningSignals(db, child.id);
 
-  const { buckets, provider } = await rankRecommendations({
+  const { buckets, provider, providerNote } = await rankRecommendations({
     childAgeMonths: ageMonths,
     childName: child.name,
     childNotes: child.notes,
@@ -103,6 +131,10 @@ async function handleRecommendations(
     places,
     learning,
     refinementPrompt,
+    locale,
+    locationLabel,
+    excludeIds: parsedInput.excludeIds,
+    refreshNonce: parsedInput.refreshNonce,
   });
 
   const now = Date.now();
@@ -136,8 +168,10 @@ async function handleRecommendations(
       locationLabel,
       weather,
     },
+    locale,
     refinementPrompt,
     provider,
+    providerNote,
     preferenceSummary: learning.summaryText,
     buckets,
   };
@@ -154,6 +188,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       city: params.get("city")?.trim() || undefined,
       childId: parseOptionalNumber(params.get("childId")),
       refinementPrompt: params.get("prompt")?.trim() || undefined,
+      locale: params.get("locale")?.trim() || undefined,
+      refreshNonce: parseOptionalNumber(params.get("refreshNonce")),
+      forceRefresh: params.get("forceRefresh") === "true" ? true : undefined,
     };
 
     const validated = recommendationInputSchema.safeParse(raw);

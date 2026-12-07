@@ -166,6 +166,27 @@ describe("parseRefinementConstraints", () => {
     expect(parsed.keywords).toContain("calm-down");
   });
 
+  it('parses Korean prompt "보채고 차 없고 물놀이 좋아해"', () => {
+    const parsed = parseRefinementConstraints("보채고 차 없고 물놀이 좋아해");
+
+    expect(parsed.preferCalm).toBe(true);
+    expect(parsed.noCar).toBe(true);
+    expect(parsed.indoorOnly).toBe(false);
+    expect(parsed.keywords).toContain("water");
+  });
+
+  it("handles Korean indoor/low-prep/animal prompts without false keyword collisions", () => {
+    const lowPrepAnimals = parseRefinementConstraints("준비 없이 간단하게 동물 놀이");
+    expect(lowPrepAnimals.lowPrep).toBe(true);
+    expect(lowPrepAnimals.indoorOnly).toBe(false);
+    expect(lowPrepAnimals.keywords).toContain("animals");
+    expect(lowPrepAnimals.keywords).not.toContain("water");
+
+    const rainyIndoor = parseRefinementConstraints("비가 와서 실내에서 블록 놀이");
+    expect(rainyIndoor.indoorOnly).toBe(true);
+    expect(rainyIndoor.keywords).toContain("blocks");
+  });
+
   it("handles empty or null prompts cleanly", () => {
     const parsed = parseRefinementConstraints(null);
     expect(parsed).toEqual({
@@ -284,6 +305,50 @@ describe("rankRecommendations (deterministic mode)", () => {
       expect(
         result.buckets.one_hour.slice(0, 2).some((item) => item.tags.includes("water"))
       ).toBe(true);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("rotates out previously shown IDs when excludeIds and refreshNonce are provided", async () => {
+    const { db, sqlite } = createDatabase(":memory:");
+    try {
+      seedDatabase(db);
+      const allActivities = db.select().from(activities).all();
+
+      const firstPass = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        weather: makeWeather(),
+        timeOfDay: "morning",
+        activities: allActivities,
+        places: makeSamplePlaces(),
+        learning: makeEmptyLearning(),
+      });
+
+      const firstQuickIds = firstPass.buckets.quick.map((item) => item.id);
+      expect(firstQuickIds.length).toBe(4);
+
+      const secondPass = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        weather: makeWeather(),
+        timeOfDay: "morning",
+        activities: allActivities,
+        places: makeSamplePlaces(),
+        learning: makeEmptyLearning(),
+        excludeIds: firstQuickIds,
+        refreshNonce: 1,
+      });
+
+      const secondQuickIds = secondPass.buckets.quick.map((item) => item.id);
+      expect(secondQuickIds.length).toBe(4);
+      // Fresh unseen candidates should rotate to the top ahead of excluded IDs
+      const freshCount = secondQuickIds.filter(
+        (id) => !firstQuickIds.includes(id)
+      ).length;
+      expect(freshCount).toBeGreaterThanOrEqual(2);
+      expect(firstQuickIds).not.toContain(secondQuickIds[0]);
     } finally {
       sqlite.close();
     }
@@ -536,10 +601,114 @@ describe("rankRecommendations (OpenAI-compatible LLM provider + fallback)", () =
 
       expect(brokenFetch).toHaveBeenCalledTimes(1);
       expect(result.provider).toBe("fallback");
+      expect(result.providerNote).toBe("openai request failed; using local ranker");
       for (const bucket of TIME_BUCKETS) {
         expect(result.buckets[bucket].length).toBeGreaterThan(0);
       }
     } finally {
+      sqlite.close();
+    }
+  });
+});
+
+describe("rankRecommendations (Gemini auto-detection + Korean localization)", () => {
+  it("auto-detects GEMINI_API_KEY, calls gemini-2.5-flash, and merges Korean title/description/whyItFits", async () => {
+    const { db, sqlite } = createDatabase(":memory:");
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
+    const prevGoogleKey = process.env.GOOGLE_API_KEY;
+    const prevLlmProvider = process.env.LLM_PROVIDER;
+    const prevLlmApiKey = process.env.LLM_API_KEY;
+    const prevLlmModel = process.env.LLM_MODEL;
+
+    try {
+      process.env.GEMINI_API_KEY = "test-gemini-secret-key";
+      delete process.env.GOOGLE_API_KEY;
+      delete process.env.LLM_PROVIDER;
+      delete process.env.LLM_API_KEY;
+      delete process.env.LLM_MODEL;
+
+      seedDatabase(db);
+      const allActivities = db.select().from(activities).all();
+      const sinkWater = allActivities.find(
+        (a) => a.slug === "sink-water-pouring-station"
+      )!;
+
+      const mockedFetch = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        buckets: {
+                          quick: [
+                            {
+                              id: `activity:${sinkWater.id}`,
+                              title: "싱크대 따뜻한 물 붓기 놀이",
+                              description:
+                                "계량컵과 작은 볼로 싱크대에서 안전하게 물을 옮겨 담으며 놀아요.",
+                              whyItFits:
+                                "강남구 집 안에서 보채는 레오가 차분하게 물놀이에 집중하기 딱 좋아요.",
+                            },
+                          ],
+                        },
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+      const result = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "레오",
+        weather: makeWeather(),
+        timeOfDay: "afternoon",
+        activities: allActivities,
+        places: makeSamplePlaces(),
+        learning: makeEmptyLearning(),
+        refinementPrompt: "보채고 차 없고 물놀이 좋아해",
+        locale: "ko",
+        locationLabel: "강남구, 서울",
+        fetchImpl: mockedFetch,
+      });
+
+      expect(mockedFetch).toHaveBeenCalledTimes(1);
+      const [calledUrl, calledInit] = mockedFetch.mock.calls[0];
+      expect(String(calledUrl)).toContain(
+        "/models/gemini-2.5-flash:generateContent?key=test-gemini-secret-key"
+      );
+      const requestBody = String(calledInit?.body ?? "");
+      expect(requestBody).toContain("강남구, 서울");
+      expect(requestBody).toContain("Locale: ko");
+
+      expect(result.provider).toBe("gemini:gemini-2.5-flash");
+      expect(result.providerNote).toBeNull();
+      expect(result.buckets.quick[0].id).toBe(`activity:${sinkWater.id}`);
+      expect(result.buckets.quick[0].title).toBe("싱크대 따뜻한 물 붓기 놀이");
+      expect(result.buckets.quick[0].description).toBe(
+        "계량컵과 작은 볼로 싱크대에서 안전하게 물을 옮겨 담으며 놀아요."
+      );
+      expect(result.buckets.quick[0].whyItFits).toBe(
+        "강남구 집 안에서 보채는 레오가 차분하게 물놀이에 집중하기 딱 좋아요."
+      );
+    } finally {
+      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGeminiKey;
+      if (prevGoogleKey === undefined) delete process.env.GOOGLE_API_KEY;
+      else process.env.GOOGLE_API_KEY = prevGoogleKey;
+      if (prevLlmProvider === undefined) delete process.env.LLM_PROVIDER;
+      else process.env.LLM_PROVIDER = prevLlmProvider;
+      if (prevLlmApiKey === undefined) delete process.env.LLM_API_KEY;
+      else process.env.LLM_API_KEY = prevLlmApiKey;
+      if (prevLlmModel === undefined) delete process.env.LLM_MODEL;
+      else process.env.LLM_MODEL = prevLlmModel;
       sqlite.close();
     }
   });

@@ -49,6 +49,7 @@ describe("getNearbyPlaces in mock mode", () => {
 
     const first = await getNearbyPlaces(db, 37.7749, -122.4194, {
       apiKey: "",
+      useOsmFallback: false,
       now,
     });
 
@@ -73,6 +74,7 @@ describe("getNearbyPlaces in mock mode", () => {
     // Second call within TTL reads from SQLite cache and recalculates distance
     const second = await getNearbyPlaces(db, 37.773, -122.418, {
       apiKey: "",
+      useOsmFallback: false,
       now: now + 60_000,
     });
 
@@ -81,6 +83,130 @@ describe("getNearbyPlaces in mock mode", () => {
     expect(second.map((p) => p.googlePlaceId).sort()).toEqual(
       first.map((p) => p.googlePlaceId).sort()
     );
+  });
+});
+
+describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
+  it("queries Overpass when Google key is unset, caches OSM places, and serves cache on 2nd call", async () => {
+    const { db } = createTestDb();
+    const now = 1_700_000_000_000;
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          elements: [
+            {
+              type: "node",
+              id: 1001,
+              lat: 37.443,
+              lon: -122.142,
+              tags: {
+                leisure: "playground",
+                name: "Heritage Park Playground",
+                "addr:street": "Homer Ave",
+                "addr:city": "Palo Alto",
+              },
+            },
+            {
+              type: "way",
+              id: 2002,
+              center: { lat: 37.445, lon: -122.145 },
+              tags: {
+                leisure: "park",
+                name: "Rinconada Park",
+              },
+            },
+            {
+              type: "node",
+              id: 3003,
+              lat: 37.446,
+              lon: -122.141,
+              tags: {
+                amenity: "library",
+                name: "Palo Alto Children's Library",
+                "addr:housenumber": "1276",
+                "addr:street": "Harriet St",
+              },
+            },
+            {
+              // Unnamed element should be skipped
+              type: "node",
+              id: 4004,
+              lat: 37.442,
+              lon: -122.143,
+              tags: {
+                leisure: "playground",
+              },
+            },
+            {
+              // Duplicate name further away should be deduplicated
+              type: "way",
+              id: 5005,
+              center: { lat: 37.452, lon: -122.15 },
+              tags: {
+                leisure: "park",
+                name: "Rinconada Park",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const first = await getNearbyPlaces(db, 37.4419, -122.143, {
+      apiKey: "",
+      fetchImpl: fetchMock,
+      now,
+    });
+
+    expect(first).toHaveLength(3);
+    expect(first.every((p) => p.source === "osm")).toBe(true);
+    expect(first.every((p) => p.googlePlaceId.startsWith("osm:"))).toBe(true);
+    expect(first.map((p) => p.name)).toContain("Heritage Park Playground");
+    expect(first.map((p) => p.name)).toContain("Rinconada Park");
+    expect(first.map((p) => p.name)).toContain("Palo Alto Children's Library");
+
+    const library = first.find((p) => p.category === "library");
+    expect(library?.address).toBe("1276 Harriet St");
+
+    // Verify Overpass request
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).toBe("https://overpass-api.de/api/interpreter");
+    expect(init?.method).toBe("POST");
+    expect(String(init?.body)).toContain("data=");
+
+    // Second call reads from SQLite cache without calling Overpass again
+    const second = await getNearbyPlaces(db, 37.4419, -122.143, {
+      apiKey: "",
+      fetchImpl: fetchMock,
+      now: now + 120_000,
+    });
+
+    expect(second).toHaveLength(3);
+    expect(second.every((p) => p.source === "cache")).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back gracefully to location-grounded mock places when Overpass fails or times out", async () => {
+    const { db } = createTestDb();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new DOMException("Aborted", "AbortError"));
+
+    const places = await getNearbyPlaces(db, 37.4419, -122.143, {
+      apiKey: "",
+      fetchImpl: fetchMock,
+      locationLabel: "Palo Alto",
+      now: 1_700_000_000_000,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(places.length).toBeGreaterThanOrEqual(5);
+    expect(places.every((p) => p.source === "mock")).toBe(true);
+    expect(places.every((p) => p.googlePlaceId.startsWith("mock:"))).toBe(true);
+    expect(places.some((p) => p.name === "Palo Alto Neighborhood Playground")).toBe(true);
   });
 });
 

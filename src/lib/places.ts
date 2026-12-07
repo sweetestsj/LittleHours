@@ -4,6 +4,8 @@ import { placesCache, type PlaceCache, type TimeBucket } from "@/db/schema";
 import { PLACE_CATEGORIES, type LocalPlace, type PlaceCategory } from "@/lib/types";
 
 const GOOGLE_PLACES_NEARBY_URL = "https://places.googleapis.com/v1/places:searchNearby";
+const OVERPASS_API_URL = "https://overpass-api.de/api/interpreter";
+const OSM_USER_AGENT = "LittleHours/0.1 (parent-helper-pwa)";
 const GOOGLE_PLACES_FIELD_MASK = [
   "places.id",
   "places.displayName",
@@ -17,6 +19,9 @@ const GOOGLE_PLACES_FIELD_MASK = [
 
 const PLACES_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const PLACES_TIMEOUT_MS = 5_000;
+const OVERPASS_TIMEOUT_MS = 4_500;
+const MAX_OSM_PLACES = 12;
+const MAX_OSM_PER_CATEGORY_FIRST_PASS = 3;
 const EARTH_RADIUS_METERS = 6_371_000;
 
 interface CategoryQuerySpec {
@@ -72,6 +77,19 @@ interface GooglePlaceResult {
 
 interface GooglePlacesNearbyResponse {
   places?: GooglePlaceResult[];
+}
+
+interface OverpassElement {
+  type?: string;
+  id?: number;
+  lat?: number;
+  lon?: number;
+  center?: { lat?: number; lon?: number };
+  tags?: Record<string, string | undefined>;
+}
+
+interface OverpassResponse {
+  elements?: OverpassElement[];
 }
 
 interface NormalizedPlaceCandidate {
@@ -191,12 +209,19 @@ function mapCacheRowToLocalPlace(
   };
 }
 
-function buildMockPlaces(lat: number, lng: number, areaKey: string): NormalizedPlaceCandidate[] {
+function buildMockPlaces(
+  lat: number,
+  lng: number,
+  areaKey: string,
+  locationLabel?: string
+): NormalizedPlaceCandidate[] {
   const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
   const offset = (northMeters: number, eastMeters: number) => ({
     lat: Number((lat + northMeters / 111_320).toFixed(6)),
     lng: Number((lng + eastMeters / (111_320 * cosLat)).toFixed(6)),
   });
+
+  const cleanLabel = locationLabel?.trim() || "";
 
   const defs: Array<{
     slug: string;
@@ -211,9 +236,11 @@ function buildMockPlaces(lat: number, lng: number, areaKey: string): NormalizedP
   }> = [
     {
       slug: "sunnybrook-playground",
-      name: "Sunnybrook Neighborhood Playground",
+      name: cleanLabel
+        ? `${cleanLabel} Neighborhood Playground`
+        : "Sunnybrook Neighborhood Playground",
       category: "playground",
-      address: "210 Sunnybrook Ln",
+      address: cleanLabel ? `210 Park Ln, ${cleanLabel}` : "210 Sunnybrook Ln",
       northMeters: 280,
       eastMeters: 220,
       rating: 4.7,
@@ -222,9 +249,11 @@ function buildMockPlaces(lat: number, lng: number, areaKey: string): NormalizedP
     },
     {
       slug: "maple-childrens-library",
-      name: "Maple Street Public Library — Children's Room",
+      name: cleanLabel
+        ? `${cleanLabel} Public Library — Children's Room`
+        : "Maple Street Public Library — Children's Room",
       category: "library",
-      address: "415 Maple St",
+      address: cleanLabel ? `415 Library Way, ${cleanLabel}` : "415 Maple St",
       northMeters: 700,
       eastMeters: -550,
       rating: 4.8,
@@ -233,9 +262,11 @@ function buildMockPlaces(lat: number, lng: number, areaKey: string): NormalizedP
     },
     {
       slug: "little-sprouts-play-cafe",
-      name: "Little Sprouts Indoor Play Café",
+      name: cleanLabel
+        ? `${cleanLabel} Indoor Play Café`
+        : "Little Sprouts Indoor Play Café",
       category: "indoor_play",
-      address: "880 Cedar Ave",
+      address: cleanLabel ? `880 Cedar Ave, ${cleanLabel}` : "880 Cedar Ave",
       northMeters: -950,
       eastMeters: 900,
       rating: 4.6,
@@ -244,9 +275,11 @@ function buildMockPlaces(lat: number, lng: number, areaKey: string): NormalizedP
     },
     {
       slug: "oakridge-splash-playground",
-      name: "Oakridge Tot Lot & Splash Pad",
+      name: cleanLabel
+        ? `${cleanLabel} Tot Lot & Splash Pad`
+        : "Oakridge Tot Lot & Splash Pad",
       category: "playground",
-      address: "640 Oakridge Dr",
+      address: cleanLabel ? `640 Oakridge Dr, ${cleanLabel}` : "640 Oakridge Dr",
       northMeters: -1_100,
       eastMeters: -650,
       rating: 4.5,
@@ -255,9 +288,11 @@ function buildMockPlaces(lat: number, lng: number, areaKey: string): NormalizedP
     },
     {
       slug: "meadowlark-botanical-park",
-      name: "Meadowlark Botanical Park & Duck Pond",
+      name: cleanLabel
+        ? `${cleanLabel} Botanical Park & Duck Pond`
+        : "Meadowlark Botanical Park & Duck Pond",
       category: "park",
-      address: "1200 Parkside Blvd",
+      address: cleanLabel ? `1200 Parkside Blvd, ${cleanLabel}` : "1200 Parkside Blvd",
       northMeters: 1_750,
       eastMeters: 1_250,
       rating: 4.8,
@@ -266,9 +301,11 @@ function buildMockPlaces(lat: number, lng: number, areaKey: string): NormalizedP
     },
     {
       slug: "childrens-discovery-museum",
-      name: "Children's Discovery Museum",
+      name: cleanLabel
+        ? `${cleanLabel} Children's Discovery Museum`
+        : "Children's Discovery Museum",
       category: "museum",
-      address: "2450 Heritage Way",
+      address: cleanLabel ? `2450 Heritage Way, ${cleanLabel}` : "2450 Heritage Way",
       northMeters: 3_100,
       eastMeters: -2_600,
       rating: 4.9,
@@ -277,9 +314,11 @@ function buildMockPlaces(lat: number, lng: number, areaKey: string): NormalizedP
     },
     {
       slug: "harborview-aquarium-zoo",
-      name: "Harborview Family Aquarium & Zoo",
+      name: cleanLabel
+        ? `${cleanLabel} Family Aquarium & Zoo`
+        : "Harborview Family Aquarium & Zoo",
       category: "aquarium_zoo",
-      address: "3900 Bayfront Pkwy",
+      address: cleanLabel ? `3900 Bayfront Pkwy, ${cleanLabel}` : "3900 Bayfront Pkwy",
       northMeters: -3_900,
       eastMeters: 3_800,
       rating: 4.7,
@@ -388,6 +427,182 @@ async function fetchGooglePlacesForCategory(
   }
 }
 
+function classifyOsmCategory(
+  tags: Record<string, string | undefined>
+): PlaceCategory | null {
+  const tourism = tags.tourism?.toLowerCase();
+  if (tourism === "zoo" || tourism === "aquarium") {
+    return "aquarium_zoo";
+  }
+  if (tourism === "museum") {
+    return "museum";
+  }
+  if (tags.amenity?.toLowerCase() === "library") {
+    return "library";
+  }
+  if (tags.leisure?.toLowerCase() === "playground") {
+    return "playground";
+  }
+  if (tags.leisure?.toLowerCase() === "park") {
+    return "park";
+  }
+  return null;
+}
+
+function buildOsmAddress(tags: Record<string, string | undefined>): string | null {
+  const full = tags["addr:full"]?.trim();
+  if (full) {
+    return full;
+  }
+
+  const streetLine = [tags["addr:housenumber"]?.trim(), tags["addr:street"]?.trim()]
+    .filter(Boolean)
+    .join(" ");
+  const locality = tags["addr:city"]?.trim() || tags["addr:suburb"]?.trim() || "";
+  const parts = [streetLine, locality].filter(Boolean);
+  return parts.length > 0 ? parts.join(", ") : null;
+}
+
+function normalizePlaceName(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function selectDiverseOsmCandidates(
+  candidates: Array<{ candidate: NormalizedPlaceCandidate; distanceMeters: number }>
+): NormalizedPlaceCandidate[] {
+  const sorted = [...candidates].sort((a, b) => a.distanceMeters - b.distanceMeters);
+  const selected: Array<{ candidate: NormalizedPlaceCandidate; distanceMeters: number }> = [];
+  const selectedIds = new Set<string>();
+  const categoryCounts = new Map<PlaceCategory, number>();
+
+  for (const entry of sorted) {
+    if (selected.length >= MAX_OSM_PLACES) break;
+    const count = categoryCounts.get(entry.candidate.category) ?? 0;
+    if (count < MAX_OSM_PER_CATEGORY_FIRST_PASS) {
+      selected.push(entry);
+      selectedIds.add(entry.candidate.googlePlaceId);
+      categoryCounts.set(entry.candidate.category, count + 1);
+    }
+  }
+
+  for (const entry of sorted) {
+    if (selected.length >= MAX_OSM_PLACES) break;
+    if (!selectedIds.has(entry.candidate.googlePlaceId)) {
+      selected.push(entry);
+      selectedIds.add(entry.candidate.googlePlaceId);
+    }
+  }
+
+  return selected
+    .sort((a, b) => a.distanceMeters - b.distanceMeters)
+    .map((entry) => entry.candidate);
+}
+
+async function fetchOsmOverpassPlaces(
+  lat: number,
+  lng: number,
+  fetchImpl: typeof fetch
+): Promise<NormalizedPlaceCandidate[]> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), OVERPASS_TIMEOUT_MS);
+
+  const overpassQuery = [
+    "[out:json][timeout:4];",
+    "(",
+    `  nwr["leisure"="playground"]["name"](around:3000,${lat},${lng});`,
+    `  nwr["leisure"="park"]["name"](around:3500,${lat},${lng});`,
+    `  nwr["amenity"="library"]["name"](around:4000,${lat},${lng});`,
+    `  nwr["tourism"~"^(museum|zoo|aquarium)$"]["name"](around:6000,${lat},${lng});`,
+    ");",
+    "out center 40;",
+  ].join("\n");
+
+  try {
+    const response = await fetchImpl(OVERPASS_API_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": OSM_USER_AGENT,
+        Accept: "application/json",
+      },
+      body: new URLSearchParams({ data: overpassQuery }).toString(),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      return [];
+    }
+
+    const data = (await response.json()) as OverpassResponse;
+    const elements = Array.isArray(data.elements) ? data.elements : [];
+
+    const byName = new Map<
+      string,
+      { candidate: NormalizedPlaceCandidate; distanceMeters: number }
+    >();
+
+    for (const el of elements) {
+      const tags = el.tags;
+      const name = tags?.name?.trim();
+      if (!tags || !name) {
+        continue;
+      }
+
+      const elType = el.type?.trim();
+      const elId = el.id;
+      const pLat = typeof el.lat === "number" ? el.lat : el.center?.lat;
+      const pLng = typeof el.lon === "number" ? el.lon : el.center?.lon;
+
+      if (
+        !elType ||
+        typeof elId !== "number" ||
+        typeof pLat !== "number" ||
+        typeof pLng !== "number" ||
+        !Number.isFinite(pLat) ||
+        !Number.isFinite(pLng)
+      ) {
+        continue;
+      }
+
+      const category = classifyOsmCategory(tags);
+      if (!category) {
+        continue;
+      }
+
+      const distanceMeters = haversineDistanceMeters(lat, lng, pLat, pLng);
+      const normalizedKey = normalizePlaceName(name);
+      const existing = byName.get(normalizedKey);
+      if (existing && existing.distanceMeters <= distanceMeters) {
+        continue;
+      }
+
+      const candidate: NormalizedPlaceCandidate = {
+        googlePlaceId: `osm:${elType}:${elId}`,
+        category,
+        name,
+        address: buildOsmAddress(tags),
+        lat: pLat,
+        lng: pLng,
+        rating: null,
+        userRatingCount: null,
+        openingHoursJson: tags.opening_hours
+          ? JSON.stringify({ osmOpeningHours: tags.opening_hours })
+          : null,
+        isOpenNow: null,
+        rawPayloadJson: JSON.stringify(el),
+      };
+
+      byName.set(normalizedKey, { candidate, distanceMeters });
+    }
+
+    return selectDiverseOsmCandidates(Array.from(byName.values()));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 function upsertCachedPlaces(
   db: AppDatabase,
   areaKey: string,
@@ -466,6 +681,8 @@ export async function getNearbyPlaces(
     fetchImpl?: typeof fetch;
     now?: number;
     forceRefresh?: boolean;
+    useOsmFallback?: boolean;
+    locationLabel?: string;
   }
 ): Promise<LocalPlace[]> {
   const now = options?.now ?? Date.now();
@@ -485,6 +702,7 @@ export async function getNearbyPlaces(
     }
   }
 
+  const fetchImpl = options?.fetchImpl ?? fetch;
   const resolvedApiKey =
     (options?.apiKey !== undefined
       ? options.apiKey
@@ -492,7 +710,6 @@ export async function getNearbyPlaces(
     )?.trim() ?? "";
 
   if (resolvedApiKey.length > 0) {
-    const fetchImpl = options?.fetchImpl ?? fetch;
     const settled = await Promise.allSettled(
       GOOGLE_CATEGORY_QUERIES.map((spec) =>
         fetchGooglePlacesForCategory(spec, lat, lng, resolvedApiKey, fetchImpl)
@@ -523,6 +740,13 @@ export async function getNearbyPlaces(
     }
   }
 
-  const mockCandidates = buildMockPlaces(lat, lng, areaKey);
+  if (options?.useOsmFallback !== false) {
+    const osmCandidates = await fetchOsmOverpassPlaces(lat, lng, fetchImpl);
+    if (osmCandidates.length > 0) {
+      return upsertCachedPlaces(db, areaKey, lat, lng, osmCandidates, now, "osm");
+    }
+  }
+
+  const mockCandidates = buildMockPlaces(lat, lng, areaKey, options?.locationLabel);
   return upsertCachedPlaces(db, areaKey, lat, lng, mockCandidates, now, "mock");
 }
