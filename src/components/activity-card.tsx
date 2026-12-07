@@ -5,14 +5,21 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
+  ExternalLink,
+  Globe,
   Home,
   MapPin,
+  Search,
   Sparkles,
   Zap,
 } from "lucide-react";
 import type { EnergyLevel } from "@/db/schema";
 import { getDictionary } from "@/lib/i18n";
-import type { Locale, RecommendationItem } from "@/lib/types";
+import type {
+  Locale,
+  RecommendationItem,
+  RecommendationLink,
+} from "@/lib/types";
 
 export interface ActivityCardProps {
   locale?: Locale;
@@ -42,6 +49,8 @@ export function ActivityCard({
   const t = dict.card;
 
   const isPlace = item.sourceType === "place";
+  const isCustom = item.sourceType === "custom";
+  const links = item.links ?? [];
   const energyLabel =
     item.energyLevel === "calm"
       ? t.energyCalm
@@ -105,10 +114,17 @@ export function ActivityCard({
           </>
         ) : (
           <>
-            <span className="inline-flex items-center gap-1 rounded-full border border-warm-border bg-sand px-2.5 py-1 text-[11px] font-semibold text-ink/85">
-              <Home className="h-3 w-3 shrink-0 text-muted" aria-hidden />
-              {t.atHome}
-            </span>
+            {isCustom ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber/30 bg-amber/12 px-2.5 py-1 text-[11px] font-semibold text-amber-deep">
+                <Sparkles className="h-3 w-3 shrink-0" aria-hidden />
+                {t.aiIdea}
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-full border border-warm-border bg-sand px-2.5 py-1 text-[11px] font-semibold text-ink/85">
+                <Home className="h-3 w-3 shrink-0 text-muted" aria-hidden />
+                {t.atHome}
+              </span>
+            )}
             <span className="inline-flex items-center gap-1 rounded-full border border-warm-border bg-linen px-2.5 py-1 text-[11px] font-medium text-muted">
               <Clock className="h-3 w-3 shrink-0" aria-hidden />
               {prepLabel}
@@ -139,6 +155,54 @@ export function ActivityCard({
         </div>
         <p>{item.whyItFits}</p>
       </div>
+
+      {/* External links row */}
+      {links.length > 0 && (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {links.map((link: RecommendationLink) => {
+            const pillConfig =
+              link.kind === "maps"
+                ? {
+                    label: t.linkMaps,
+                    Icon: MapPin,
+                    className:
+                      "border-terracotta/25 bg-terracotta/10 text-terracotta-deep hover:border-terracotta/45 hover:bg-terracotta/15",
+                  }
+                : link.kind === "website"
+                  ? {
+                      label: t.linkWebsite,
+                      Icon: Globe,
+                      className:
+                        "border-sage/30 bg-sage/12 text-sage hover:border-sage/50 hover:bg-sage/20",
+                    }
+                  : {
+                      label: t.linkSearch,
+                      Icon: Search,
+                      className:
+                        "border-warm-border bg-sand/85 text-ink/85 hover:bg-sand hover:text-ink",
+                    };
+
+            const { label, Icon, className } = pillConfig;
+
+            return (
+              <a
+                key={`${link.kind}-${link.url}`}
+                href={link.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition active:scale-[0.98] ${className}`}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                <span>{label}</span>
+                <ExternalLink
+                  className="h-3 w-3 shrink-0 opacity-70"
+                  aria-hidden
+                />
+              </a>
+            );
+          })}
+        </div>
+      )}
 
       {/* Expandable details section */}
       {hasDetails && (

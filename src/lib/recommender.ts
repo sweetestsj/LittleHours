@@ -12,6 +12,7 @@ import type {
   LocalPlace,
   PlaceCategory,
   RecommendationItem,
+  RecommendationLink,
   TimeOfDay,
   WeatherSnapshot,
 } from "@/lib/types";
@@ -46,6 +47,7 @@ export interface RankRecommendationsInput {
   locale?: Locale;
   locationLabel?: string;
   excludeIds?: string[];
+  excludeTitles?: string[];
   refreshNonce?: number;
   llmConfig?: LlmConfig;
   fetchImpl?: typeof fetch;
@@ -284,6 +286,81 @@ function safeParseStringArray(jsonStr: string | null | undefined): string[] {
   }
 }
 
+/**
+ * Only permits valid http:// or https:// URLs; rejects javascript:, data:, or malformed strings.
+ */
+export function sanitizeExternalUrl(
+  url: string | null | undefined
+): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds clickable Maps, optional Website, and Hours & Info search links for a place/outing.
+ */
+export function buildPlaceLinks(input: {
+  name: string;
+  address?: string | null;
+  mapsUrl?: string | null;
+  mapsQuery?: string | null;
+  websiteUrl?: string | null;
+  locationLabel?: string;
+  locale: Locale;
+}): RecommendationLink[] {
+  const isKo = input.locale === "ko";
+  const cleanName = input.name.trim();
+  const cleanLocation = input.locationLabel?.trim() || "";
+  const cleanAddress = input.address?.trim() || "";
+  const fallbackQuery =
+    input.mapsQuery?.trim() ||
+    (cleanAddress
+      ? `${cleanName} ${cleanAddress}`
+      : cleanLocation
+        ? `${cleanName} ${cleanLocation}`
+        : cleanName);
+
+  const safeMapsUrl =
+    sanitizeExternalUrl(input.mapsUrl) ??
+    `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(fallbackQuery)}`;
+
+  const links: RecommendationLink[] = [
+    {
+      kind: "maps",
+      label: isKo ? "지도" : "Maps",
+      url: safeMapsUrl,
+    },
+  ];
+
+  const safeWebsiteUrl = sanitizeExternalUrl(input.websiteUrl);
+  if (safeWebsiteUrl) {
+    links.push({
+      kind: "website",
+      label: isKo ? "웹사이트" : "Website",
+      url: safeWebsiteUrl,
+    });
+  }
+
+  const searchQuery = `${cleanName} ${cleanLocation}`.trim();
+  links.push({
+    kind: "search",
+    label: isKo ? "정보 검색" : "Hours & Info",
+    url: `https://www.google.com/search?q=${encodeURIComponent(searchQuery)}`,
+  });
+
+  return links;
+}
+
 interface CandidateMeta {
   item: RecommendationItem;
   distanceMeters: number | null;
@@ -356,7 +433,9 @@ const PLACE_CATEGORY_META: Record<
 
 function placeToCandidate(
   place: LocalPlace,
-  childAgeMonths: number
+  childAgeMonths: number,
+  locale: Locale,
+  locationLabel?: string
 ): CandidateMeta {
   const meta = PLACE_CATEGORY_META[place.category] ?? PLACE_CATEGORY_META.park;
   const setting: ActivitySetting = place.isOutdoor ? "outdoor" : "indoor";
@@ -376,6 +455,14 @@ function placeToCandidate(
         : place.openStatusLabel;
 
   const whyItFits = `${place.distanceLabel} away (${openBit.toLowerCase()}) — ${meta.whyPhrase} for a ${childAgeMonths}-month-old.`;
+  const links = buildPlaceLinks({
+    name: place.name,
+    address: place.address,
+    mapsUrl: place.mapsUrl,
+    websiteUrl: place.websiteUrl,
+    locationLabel,
+    locale,
+  });
 
   const item: RecommendationItem = {
     id: `place:${place.googlePlaceId}`,
@@ -397,6 +484,7 @@ function placeToCandidate(
     openStatusLabel: place.openStatusLabel,
     isOpenNow: place.isOpenNow,
     address: place.address,
+    links,
     score: 50,
   };
 
@@ -474,7 +562,8 @@ function scoreCandidate(
   candidate: CandidateMeta,
   input: RankRecommendationsInput,
   constraints: RefinementConstraints,
-  excludeIdSet: Set<string>
+  excludeIdSet: Set<string>,
+  excludeTitleSet: Set<string>
 ): number {
   const { item } = candidate;
   const { childAgeMonths, weather, timeOfDay, learning, childNotes } = input;
@@ -700,7 +789,10 @@ function scoreCandidate(
   }
 
   // 7. Refresh / Shuffle rotation
-  if (excludeIdSet.has(item.id)) {
+  if (
+    excludeIdSet.has(item.id) ||
+    excludeTitleSet.has(item.title.trim().toLowerCase())
+  ) {
     score -= 45;
   }
   if (input.refreshNonce && input.refreshNonce > 0) {
@@ -796,10 +888,19 @@ function selectBalancedBucketItems(
 }
 
 const llmBucketEntrySchema = z.object({
-  id: z.string().min(1),
-  title: z.string().min(1).max(160).optional(),
-  description: z.string().min(1).max(500).optional(),
-  whyItFits: z.string().min(1).max(320).optional(),
+  id: z.string().trim().min(1).max(200).optional(),
+  sourceType: z.enum(["generic", "place", "custom"]).optional(),
+  title: z.string().trim().min(1).max(160).optional(),
+  description: z.string().trim().min(1).max(600).optional(),
+  whyItFits: z.string().trim().min(1).max(360).optional(),
+  setting: z.enum(["indoor", "outdoor", "either"]).optional(),
+  energyLevel: z.enum(["calm", "moderate", "active"]).optional(),
+  prepMinutes: z.coerce.number().min(0).max(120).optional(),
+  materials: z.array(z.string().trim().min(1).max(80)).max(8).optional(),
+  tags: z.array(z.string().trim().min(1).max(40)).max(8).optional(),
+  address: z.string().trim().max(240).optional().nullable(),
+  mapsQuery: z.string().trim().max(240).optional().nullable(),
+  websiteUrl: z.string().trim().max(500).optional().nullable(),
 });
 
 const llmResponseSchema = z.object({
@@ -820,6 +921,7 @@ function stripJsonCodeFences(raw: string): string {
 function buildLlmPrompt(
   input: RankRecommendationsInput,
   candidatePoolByBucket: Record<TimeBucket, RecommendationItem[]>,
+  constraints: RefinementConstraints,
   locale: Locale
 ): string {
   const compactCandidates: Record<
@@ -834,7 +936,6 @@ function buildLlmPrompt(
       tags: string[];
       distanceLabel?: string;
       openStatusLabel?: string;
-      whyItFits: string;
     }>
   > = {
     quick: [],
@@ -856,27 +957,47 @@ function buildLlmPrompt(
         tags: item.tags,
         distanceLabel: item.distanceLabel,
         openStatusLabel: item.openStatusLabel,
-        whyItFits: item.whyItFits,
       }));
   }
 
+  const nearbyPlacesSummary = input.places.slice(0, 12).map((p) => ({
+    id: `place:${p.googlePlaceId}`,
+    name: p.name,
+    category: p.category,
+    distanceLabel: p.distanceLabel,
+    address: p.address,
+    openStatus: p.openStatusLabel,
+    isOutdoor: p.isOutdoor,
+    websiteUrl: p.websiteUrl ?? null,
+    suggestedBucket: p.suggestedBucket,
+  }));
+
   const locationLabel = input.locationLabel?.trim() || "Nearby";
   const isKorean = locale === "ko";
+  const isRainyOrUnfriendly =
+    !input.weather.outdoorFriendly || input.weather.condition === "rainy";
+  const outingsImpractical =
+    constraints.indoorOnly || (constraints.noCar && isRainyOrUnfriendly);
+
+  const cleanExcludeTitles = (input.excludeTitles ?? [])
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, 40);
+
+  const mixInstruction = outingsImpractical
+    ? `Mix requirement: Because indoor-only or rainy + no-car constraints apply, prioritize creative, concrete at-home ideas ("sourceType":"custom") and only include an indoor local outing if genuinely practical.`
+    : `Mix requirement: In EACH of the 4 buckets (quick, one_hour, two_hours, half_full_day), include a practical mix of up to 4 items with at least 1 inventive at-home idea ("sourceType":"custom") AND at least 1 real local outing ("sourceType":"place") tailored to ${locationLabel}.`;
 
   const languageInstructions = isKorean
     ? [
-        `Language (locale=ko): Write natural, warm, parent-friendly Korean for "title", "description", and "whyItFits" on every selected item! Keep place proper names recognizable (you may add natural Korean phrasing around them), and make every "whyItFits" feel tailored to ${input.childName}, ${locationLabel}, the weather, and the parent's request.`,
-        `Return STRICT JSON only with shape:`,
-        `{"buckets":{"quick":[{"id":"...","title":"...","description":"...","whyItFits":"..."}],"one_hour":[...],"two_hours":[...],"half_full_day":[...]}}`,
+        `Language (locale=ko): Write ALL "title", "description", "whyItFits", and "materials" in warm, natural, parent-friendly Korean. Keep real proper place names recognizable (you may add natural Korean context around them).`,
       ]
     : [
-        `Language (locale=en): Write a warm, concise, personalized 1-sentence "whyItFits" in English tailored to ${input.childName}, ${locationLabel}, the weather, and the live request.`,
-        `Return STRICT JSON only with shape:`,
-        `{"buckets":{"quick":[{"id":"...","whyItFits":"..."}],"one_hour":[...],"two_hours":[...],"half_full_day":[...]}}`,
+        `Language (locale=en): Write ALL "title", "description", "whyItFits", and "materials" in warm, crisp, parent-friendly English.`,
       ];
 
   return [
-    `You are LittleHours, a warm, practical toddler activity planner.`,
+    `You are LittleHours, a creative, practical toddler activity planner and local outing guide.`,
     `Child: ${input.childName}, age ${input.childAgeMonths} months.${input.childNotes ? ` Notes: ${input.childNotes}` : ""}`,
     `Location: ${locationLabel}.`,
     `Locale: ${locale}.`,
@@ -887,13 +1008,27 @@ function buildLlmPrompt(
     input.refinementPrompt
       ? `Parent live request: "${input.refinementPrompt}"`
       : `Parent live request: none.`,
-    input.refreshNonce && input.refreshNonce > 0
-      ? `Refresh requested: prioritize fresh variety from the top candidates.`
+    cleanExcludeTitles.length > 0
+      ? `Avoid repeating these recently shown ideas: ${cleanExcludeTitles.join(" | ")}`
       : ``,
-    `Task: For each of the 4 buckets (quick, one_hour, two_hours, half_full_day), pick and order the best up to 4 candidate IDs from the provided list.`,
-    `Only use IDs that exist in that bucket's candidates.`,
+    input.refreshNonce && input.refreshNonce > 0
+      ? `Refresh requested (nonce=${input.refreshNonce}): invent genuinely fresh, unexpected ideas different from previous lists.`
+      : ``,
+    `Creative quality rules:`,
+    `- Be specific, vivid, and non-generic. Never suggest vague clichés like "play with toys" or "go to a park".`,
+    `- Each "description" must be a concrete, actionable 2-sentence parent guide: exact setup steps, playful twist, what to bring, or what to do there.`,
+    `- Each "whyItFits" must be a tailored 1-sentence reason referencing ${input.childName}'s age (${input.childAgeMonths} months), today's weather, mood, or ${locationLabel}.`,
+    `- You may EITHER invent brand-new at-home ideas ("sourceType":"custom") and real local outings ("sourceType":"place") in ${locationLabel}, OR adapt/reference a strong candidate from the grounding list below by keeping its "id".`,
+    mixInstruction,
+    `- For EVERY outing ("sourceType":"place"), ALWAYS include "mapsQuery" (e.g. "Palo Alto Junior Museum & Zoo, Palo Alto, CA") and "address" if known, plus "websiteUrl" ONLY if you are confident it is a real official https:// URL (otherwise null).`,
     ...languageInstructions,
-    `Candidates:`,
+    `Return STRICT JSON only (no markdown) with shape:`,
+    `{"buckets":{"quick":[...],"one_hour":[...],"two_hours":[...],"half_full_day":[...]}}`,
+    `Each item shape:`,
+    `{"id":"optional-candidate-id","sourceType":"custom"|"place"|"generic","title":"...","description":"2 concrete sentences","whyItFits":"1 tailored sentence","setting":"indoor"|"outdoor"|"either","energyLevel":"calm"|"moderate"|"active","prepMinutes":5,"materials":["item1","item2"],"tags":["tag1","tag2"],"address":"optional or null","mapsQuery":"Place Name, City (required for outings)","websiteUrl":"https://... or null"}`,
+    `Real nearby places grounding:`,
+    JSON.stringify(nearbyPlacesSummary),
+    `Candidate activity inspiration:`,
     JSON.stringify(compactCandidates),
   ]
     .filter(Boolean)
@@ -912,7 +1047,7 @@ async function callLlmProvider(
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
+  const timeout = setTimeout(() => controller.abort(), 16000);
 
   try {
     if (provider === "openai") {
@@ -929,7 +1064,7 @@ async function callLlmProvider(
         },
         body: JSON.stringify({
           model,
-          temperature: 0.4,
+          temperature: 0.7,
           response_format: { type: "json_object" },
           messages: [
             {
@@ -969,8 +1104,8 @@ async function callLlmProvider(
         },
         body: JSON.stringify({
           model,
-          max_tokens: 1400,
-          temperature: 0.4,
+          max_tokens: 3200,
+          temperature: 0.7,
           system:
             "You return strict JSON matching the requested schema. No markdown or commentary.",
           messages: [{ role: "user", content: prompt }],
@@ -1005,7 +1140,8 @@ async function callLlmProvider(
         body: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: prompt }] }],
           generationConfig: {
-            temperature: 0.4,
+            temperature: 0.75,
+            maxOutputTokens: 3200,
             responseMimeType: "application/json",
           },
         }),
@@ -1147,6 +1283,9 @@ export async function rankRecommendations(
   const locale: Locale = input.locale ?? "en";
   const constraints = parseRefinementConstraints(input.refinementPrompt);
   const excludeIdSet = new Set(input.excludeIds ?? []);
+  const excludeTitleSet = new Set(
+    (input.excludeTitles ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)
+  );
 
   const candidatesByBucket: Record<TimeBucket, CandidateMeta[]> = {
     quick: [],
@@ -1162,7 +1301,8 @@ export async function rankRecommendations(
       candidate,
       input,
       constraints,
-      excludeIdSet
+      excludeIdSet,
+      excludeTitleSet
     );
     candidate.item = tailorWhyItFitsForRefinement(
       candidate.item,
@@ -1173,12 +1313,18 @@ export async function rankRecommendations(
   }
 
   for (const place of input.places) {
-    const candidate = placeToCandidate(place, input.childAgeMonths);
+    const candidate = placeToCandidate(
+      place,
+      input.childAgeMonths,
+      locale,
+      input.locationLabel
+    );
     candidate.item.score = scoreCandidate(
       candidate,
       input,
       constraints,
-      excludeIdSet
+      excludeIdSet,
+      excludeTitleSet
     );
     candidate.item = tailorWhyItFitsForRefinement(
       candidate.item,
@@ -1248,7 +1394,7 @@ export async function rankRecommendations(
   );
 
   try {
-    const prompt = buildLlmPrompt(input, poolByBucket, locale);
+    const prompt = buildLlmPrompt(input, poolByBucket, constraints, locale);
     const rawText = await callLlmProvider(
       resolvedLlm.provider,
       {
@@ -1291,27 +1437,180 @@ export async function rankRecommendations(
         poolByBucket[bucket].map((item) => [item.id, item])
       );
       const llmEntries = validated.data.buckets[bucket] ?? [];
-      const seen = new Set<string>();
+      const seenIds = new Set<string>();
+      const seenTitles = new Set<string>();
       const selected: RecommendationItem[] = [];
 
-      for (const entry of llmEntries) {
+      for (let idx = 0; idx < llmEntries.length; idx += 1) {
         if (selected.length >= MAX_ITEMS_PER_BUCKET) break;
-        const base = poolMap.get(entry.id);
-        if (!base || seen.has(entry.id)) continue;
-        seen.add(entry.id);
+        const entry = llmEntries[idx]!;
+        const matchedCandidate = entry.id ? poolMap.get(entry.id) : undefined;
+
+        if (matchedCandidate) {
+          if (seenIds.has(matchedCandidate.id)) continue;
+
+          const mergedTitle = entry.title?.trim() || matchedCandidate.title;
+          const mergedAddress =
+            entry.address !== undefined
+              ? entry.address
+              : matchedCandidate.address;
+
+          let mergedLinks = matchedCandidate.links;
+          const existingMapsUrl = matchedCandidate.links?.find(
+            (l) => l.kind === "maps"
+          )?.url;
+          const existingWebsiteUrl = matchedCandidate.links?.find(
+            (l) => l.kind === "website"
+          )?.url;
+          const safeEntryWebsite = sanitizeExternalUrl(entry.websiteUrl);
+
+          if (
+            matchedCandidate.sourceType === "place" ||
+            entry.sourceType === "place" ||
+            Boolean(entry.mapsQuery)
+          ) {
+            mergedLinks = buildPlaceLinks({
+              name: mergedTitle,
+              address: mergedAddress,
+              mapsUrl: existingMapsUrl ?? null,
+              mapsQuery: entry.mapsQuery ?? null,
+              websiteUrl: safeEntryWebsite ?? existingWebsiteUrl ?? null,
+              locationLabel: input.locationLabel,
+              locale,
+            });
+          } else if (safeEntryWebsite) {
+            mergedLinks = [
+              ...(matchedCandidate.links ?? []).filter(
+                (l) => l.kind !== "website"
+              ),
+              {
+                kind: "website",
+                label: locale === "ko" ? "웹사이트" : "Website",
+                url: safeEntryWebsite,
+              },
+            ];
+          }
+
+          seenIds.add(matchedCandidate.id);
+          seenTitles.add(mergedTitle.toLowerCase());
+          selected.push({
+            ...matchedCandidate,
+            title: mergedTitle,
+            description:
+              entry.description?.trim() || matchedCandidate.description,
+            whyItFits: entry.whyItFits?.trim() || matchedCandidate.whyItFits,
+            setting: entry.setting ?? matchedCandidate.setting,
+            energyLevel: entry.energyLevel ?? matchedCandidate.energyLevel,
+            prepMinutes:
+              entry.prepMinutes !== undefined
+                ? Math.round(entry.prepMinutes)
+                : matchedCandidate.prepMinutes,
+            materials:
+              entry.materials && entry.materials.length > 0
+                ? entry.materials
+                : matchedCandidate.materials,
+            tags:
+              entry.tags && entry.tags.length > 0
+                ? entry.tags.map((t) => t.toLowerCase())
+                : matchedCandidate.tags,
+            address: mergedAddress,
+            links: mergedLinks,
+          });
+          continue;
+        }
+
+        // Freshly generated recommendation (not in candidate pool)
+        const genTitle = entry.title?.trim();
+        const genDescription = entry.description?.trim();
+        if (!genTitle || !genDescription) {
+          continue;
+        }
+
+        const titleKey = genTitle.toLowerCase();
+        if (seenTitles.has(titleKey)) {
+          continue;
+        }
+
+        let genId = `gen:${bucket}:${idx}`;
+        let suffix = 1;
+        while (seenIds.has(genId)) {
+          genId = `gen:${bucket}:${idx}_${suffix}`;
+          suffix += 1;
+        }
+
+        const resolvedSourceType =
+          entry.sourceType ??
+          (entry.mapsQuery || entry.address ? "place" : "custom");
+
+        const safeWebsiteUrl = sanitizeExternalUrl(entry.websiteUrl);
+        let genLinks: RecommendationLink[] | undefined;
+        if (resolvedSourceType === "place" || Boolean(entry.mapsQuery)) {
+          genLinks = buildPlaceLinks({
+            name: genTitle,
+            address: entry.address ?? null,
+            mapsQuery: entry.mapsQuery ?? null,
+            websiteUrl: safeWebsiteUrl,
+            locationLabel: input.locationLabel,
+            locale,
+          });
+        } else if (safeWebsiteUrl) {
+          genLinks = [
+            {
+              kind: "website",
+              label: locale === "ko" ? "웹사이트" : "Website",
+              url: safeWebsiteUrl,
+            },
+          ];
+        }
+
+        const defaultWhy =
+          locale === "ko"
+            ? `${input.childAgeMonths}개월 ${input.childName}에게 지금 날씨와 시간에 잘 어울리는 활동이에요.`
+            : `Tailored for ${input.childName} (${input.childAgeMonths} months) right now.`;
+
+        seenIds.add(genId);
+        seenTitles.add(titleKey);
         selected.push({
-          ...base,
-          title: entry.title?.trim() || base.title,
-          description: entry.description?.trim() || base.description,
-          whyItFits: entry.whyItFits?.trim() || base.whyItFits,
+          id: genId,
+          sourceType: resolvedSourceType,
+          activityId: null,
+          placeCacheId: null,
+          title: genTitle,
+          description: genDescription,
+          whyItFits: entry.whyItFits?.trim() || defaultWhy,
+          timeBucket: bucket,
+          setting:
+            entry.setting ??
+            (resolvedSourceType === "place" ? "either" : "indoor"),
+          energyLevel: entry.energyLevel ?? "moderate",
+          prepMinutes:
+            entry.prepMinutes !== undefined
+              ? Math.round(entry.prepMinutes)
+              : resolvedSourceType === "place"
+                ? 10
+                : 5,
+          materials: entry.materials ?? [],
+          tags:
+            entry.tags && entry.tags.length > 0
+              ? entry.tags.map((t) => t.toLowerCase())
+              : [resolvedSourceType === "place" ? "outings" : "creative"],
+          address: entry.address ?? null,
+          links: genLinks,
+          score: 95 - selected.length * 3,
         });
       }
 
       // Fill any remaining slots with deterministic items
       for (const fallbackItem of deterministicBuckets[bucket]) {
         if (selected.length >= MAX_ITEMS_PER_BUCKET) break;
-        if (seen.has(fallbackItem.id)) continue;
-        seen.add(fallbackItem.id);
+        if (
+          seenIds.has(fallbackItem.id) ||
+          seenTitles.has(fallbackItem.title.trim().toLowerCase())
+        ) {
+          continue;
+        }
+        seenIds.add(fallbackItem.id);
+        seenTitles.add(fallbackItem.title.trim().toLowerCase());
         selected.push(fallbackItem);
       }
 

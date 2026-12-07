@@ -36,6 +36,7 @@ const refineInputSchema = z.object({
   refinementPrompt: z.string().trim().max(500),
   locale: z.enum(["en", "ko"]).optional().default("en"),
   excludeIds: z.array(z.string().min(1).max(200)).max(60).optional(),
+  excludeTitles: z.array(z.string().trim().min(1).max(200)).max(60).optional(),
   refreshNonce: z.number().int().min(0).optional(),
   forceRefresh: z.boolean().optional(),
 });
@@ -170,6 +171,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       locale,
       locationLabel,
       excludeIds: validated.data.excludeIds,
+      excludeTitles: validated.data.excludeTitles,
       refreshNonce: validated.data.refreshNonce,
     });
 

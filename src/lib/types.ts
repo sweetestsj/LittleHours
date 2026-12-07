@@ -30,6 +30,12 @@ export type PlaceCategory = (typeof PLACE_CATEGORIES)[number];
 
 export type Locale = "en" | "ko";
 
+export interface RecommendationLink {
+  label: string;
+  url: string;
+  kind: "maps" | "website" | "search";
+}
+
 export interface LocalPlace {
   id: number | null;
   googlePlaceId: string;
@@ -46,6 +52,8 @@ export interface LocalPlace {
   openStatusLabel: string;
   suggestedBucket: TimeBucket;
   isOutdoor: boolean;
+  websiteUrl?: string | null;
+  mapsUrl?: string | null;
   source: "google_places" | "osm" | "cache" | "mock";
 }
 
@@ -58,7 +66,7 @@ export type TimeOfDay =
 
 export interface RecommendationItem {
   id: string;
-  sourceType: "generic" | "place";
+  sourceType: "generic" | "place" | "custom";
   activityId: number | null;
   placeCacheId: number | null;
   title: string;
@@ -74,6 +82,7 @@ export interface RecommendationItem {
   openStatusLabel?: string;
   isOpenNow?: boolean | null;
   address?: string | null;
+  links?: RecommendationLink[];
   score: number;
 }
 
