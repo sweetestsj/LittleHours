@@ -99,6 +99,17 @@ export function ContextStrip({
       : `${Math.round(weather.temperatureF)}°F`
     : null;
 
+  const cleanCondition = weather
+    ? weather.summary.replace(/^\s*-?\d+\s*°[FC]\s*·\s*/i, "").trim()
+    : "";
+
+  const weatherDisplay =
+    weather && temperatureDisplay
+      ? cleanCondition
+        ? `${temperatureDisplay} · ${cleanCondition}`
+        : temperatureDisplay
+      : null;
+
   const gpsText = (() => {
     if (isLocating) return dict.context.locating;
     if (locationLabel) return locationLabel;
@@ -146,18 +157,12 @@ export function ContextStrip({
         {/* Live weather pill */}
         <div
           className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-warm-border bg-linen px-3.5 py-2 text-xs font-medium text-ink"
-          aria-label={
-            weather && temperatureDisplay
-              ? `${temperatureDisplay}, ${weather.summary}`
-              : dict.context.weatherLoading
-          }
+          aria-label={weatherDisplay ?? dict.context.weatherLoading}
         >
-          {weather && temperatureDisplay ? (
+          {weather && weatherDisplay ? (
             <>
               <WeatherIcon condition={weather.condition} />
-              <span>
-                {temperatureDisplay} · {weather.summary}
-              </span>
+              <span>{weatherDisplay}</span>
             </>
           ) : (
             <>

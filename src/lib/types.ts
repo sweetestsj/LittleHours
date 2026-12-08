@@ -54,7 +54,7 @@ export interface LocalPlace {
   isOutdoor: boolean;
   websiteUrl?: string | null;
   mapsUrl?: string | null;
-  source: "google_places" | "osm" | "cache" | "mock";
+  source: "google_places" | "osm" | "gemini_search" | "cache" | "mock";
 }
 
 export type TimeOfDay =

@@ -991,16 +991,21 @@ function tailorWhyItFitsForRefinement(
 }
 
 function isOutingsImpractical(
-  constraints: RefinementConstraints,
-  weather: WeatherSnapshot
+  constraints: RefinementConstraints
 ): boolean {
-  const isRainyOrUnfriendly =
-    !weather.outdoorFriendly || weather.condition === "rainy";
-  return constraints.indoorOnly || (isRainyOrUnfriendly && constraints.noCar);
+  return constraints.indoorOnly;
 }
 
-function getItemPriorityTier(item: RecommendationItem): number {
+function getItemPriorityTier(
+  item: RecommendationItem,
+  weather: WeatherSnapshot
+): number {
+  const isOutdoorUnfriendly =
+    !weather.outdoorFriendly || weather.condition === "rainy";
   if (item.sourceType === "place") {
+    if (isOutdoorUnfriendly && item.setting === "outdoor") {
+      return 1.5;
+    }
     const hasWebsite = item.links?.some((l) => l.kind === "website") ?? false;
     return hasWebsite ? 0 : 1;
   }
@@ -1012,11 +1017,11 @@ function prioritizeBucketItems(
   constraints: RefinementConstraints,
   weather: WeatherSnapshot
 ): RecommendationItem[] {
-  if (isOutingsImpractical(constraints, weather)) {
+  if (isOutingsImpractical(constraints)) {
     return items;
   }
   return items
-    .map((item, idx) => ({ item, idx, tier: getItemPriorityTier(item) }))
+    .map((item, idx) => ({ item, idx, tier: getItemPriorityTier(item, weather) }))
     .sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier;
       return a.idx - b.idx;
@@ -1042,14 +1047,14 @@ function selectBalancedBucketItems(
     );
   }
 
-  const outingsImpractical = isOutingsImpractical(constraints, weather);
+  const outingsImpractical = isOutingsImpractical(constraints);
   const isRainyOrUnfriendly =
     !weather.outdoorFriendly || weather.condition === "rainy";
 
   const chosen: CandidateMeta[] = [];
   const chosenIds = new Set<string>();
 
-  // When outings are practical, include up to 2 viable real places (preferring those with websites)
+  // When outings are practical, include up to 2 viable real places (preferring indoor POIs in cold/rainy weather and places with websites)
   if (!outingsImpractical) {
     const viablePlaces = sorted
       .filter(
@@ -1064,7 +1069,8 @@ function selectBalancedBucketItems(
       )
       .sort((a, b) => {
         const tierDiff =
-          getItemPriorityTier(a.item) - getItemPriorityTier(b.item);
+          getItemPriorityTier(a.item, weather) -
+          getItemPriorityTier(b.item, weather);
         if (tierDiff !== 0) return tierDiff;
         if (b.item.score !== a.item.score) return b.item.score - a.item.score;
         return a.item.title.localeCompare(b.item.title);
@@ -1289,16 +1295,20 @@ function buildLlmPrompt(
   const isKorean = locale === "ko";
   const isRainyOrUnfriendly =
     !input.weather.outdoorFriendly || input.weather.condition === "rainy";
-  const outingsImpractical =
-    constraints.indoorOnly || (constraints.noCar && isRainyOrUnfriendly);
+  const outingsImpractical = constraints.indoorOnly;
 
   const cleanExcludeTitles = (input.excludeTitles ?? [])
     .map((t) => t.trim())
     .filter(Boolean)
     .slice(0, 40);
 
+  const weatherPoiDirective =
+    isRainyOrUnfriendly && !outingsImpractical
+      ? `Weather is chilly/wet — prioritize REAL INDOOR POIs (public libraries, children's museums, aquariums, indoor play spaces, science centers) FIRST in every bucket, NOT just at-home activities!`
+      : ``;
+
   const mixInstruction = outingsImpractical
-    ? `Mix requirement: Because indoor-only or rainy + no-car constraints apply, prioritize 3 creative, concrete at-home ideas ("sourceType":"custom") per bucket and only include an indoor local outing if genuinely practical.`
+    ? `Mix requirement: Because the parent explicitly requested indoor/at-home only, prioritize 3 creative, concrete at-home ideas ("sourceType":"custom") per bucket and only include an indoor local outing if genuinely practical.`
     : `Mix requirement (PRIORITIZE REAL POIs FIRST): In "one_hour", "two_hours", and "half_full_day", return 2 real grounded POIs ("sourceType":"place") with official websites FIRST + 1 inventive at-home idea ("sourceType":"custom"). In "quick", return 1–2 real nearby POIs ("sourceType":"place") FIRST + 1–2 quick at-home ideas ("sourceType":"custom"). Keep each description concise (1–2 short sentences, under 180 chars) and each whyItFits under 120 chars.`;
 
   const languageInstructions = isKorean
@@ -1335,6 +1345,7 @@ function buildLlmPrompt(
     `- Each "whyItFits" must be a tailored 1-sentence reason referencing ${input.childName}'s age (${input.childAgeMonths} months), today's weather, mood, or ${locationLabel}.`,
     `- You may EITHER suggest real grounded local outings ("sourceType":"place") found via Google Search and brand-new at-home ideas ("sourceType":"custom"), OR adapt/reference a strong candidate from the grounding list below by keeping its "id".`,
     mixInstruction,
+    weatherPoiDirective,
     `- For EVERY local outing/event/park/library/museum ("sourceType":"place"):`,
     `  1) ALWAYS provide the exact official venue name + full street address in "address" and "mapsQuery" (e.g. "Cozby Library and Community Commons, 177 N Heartz Rd, Coppell, TX 75019") so Google Maps opens the exact POI page.`,
     `  2) Provide the real official "websiteUrl" (city parks & rec, public library events/storytime page, museum/zoo official website) whenever found via Google Search or listed in Real nearby places (use null if unsure — never guess a URL).`,
@@ -1643,9 +1654,9 @@ async function callLlmProvider(
         : [];
       const isGrounded = useGrounding && groundingSources.length > 0;
 
-      if (groundingSources.length > 0) {
+      if (useGrounding) {
         console.info(
-          `[LittleHours LLM] Grounded via Google Search (${groundingSources.length} sources)`
+          `[LittleHours LLM] Search grounding returned ${groundingSources.length} chunks`
         );
       }
 

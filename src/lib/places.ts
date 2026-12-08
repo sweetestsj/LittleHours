@@ -25,6 +25,9 @@ const GOOGLE_PLACES_FIELD_MASK = [
 const PLACES_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const PLACES_TIMEOUT_MS = 5_000;
 const OVERPASS_TIMEOUT_MS = 7_000;
+const GEMINI_SEARCH_TIMEOUT_MS = 14_000;
+const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
+const DEFAULT_GEMINI_SEARCH_MODEL = "gemini-3.5-flash-lite";
 const MAX_OSM_PLACES = 12;
 const MAX_OSM_PER_CATEGORY_FIRST_PASS = 3;
 const EARTH_RADIUS_METERS = 6_371_000;
@@ -231,6 +234,15 @@ function buildDefaultMapsUrl(input: {
   if (isMock) {
     const query = `${input.name} near ${input.locationLabel?.trim() || `${input.lat.toFixed(3)},${input.lng.toFixed(3)}`}`;
     return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+  }
+
+  if (placeId?.startsWith("gsearch:")) {
+    const placeQuery = input.address?.trim()
+      ? `${input.name}, ${input.address.trim()}`
+      : input.locationLabel?.trim()
+        ? `${input.name}, ${input.locationLabel.trim()}`
+        : input.name;
+    return `https://www.google.com/maps/place/${encodeURIComponent(placeQuery)}`;
   }
 
   if (placeId?.startsWith("osm:")) {
@@ -855,6 +867,393 @@ function upsertCachedPlaces(
   return saved.sort((a, b) => a.distanceMeters - b.distanceMeters);
 }
 
+interface GeminiGroundingChunk {
+  title: string;
+  uri: string;
+}
+
+const GEMINI_URL_STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "park",
+  "parks",
+  "city",
+  "home",
+  "www",
+  "com",
+  "org",
+  "net",
+  "gov",
+  "edu",
+  "http",
+  "https",
+  "html",
+  "php",
+  "index",
+  "page",
+  "info",
+  "official",
+  "visit",
+  "kids",
+  "toddler",
+  "toddlers",
+  "local",
+  "near",
+  "nearby",
+  "center",
+  "public",
+  "county",
+  "state",
+  "play",
+  "area",
+]);
+
+function slugifyPlaceName(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  return slug || "place";
+}
+
+function normalizeGeminiPoiCategory(
+  rawCategory: unknown,
+  name: string
+): PlaceCategory {
+  if (typeof rawCategory === "string") {
+    const cleaned = rawCategory.trim().toLowerCase();
+    if (isPlaceCategory(cleaned)) {
+      return cleaned;
+    }
+  }
+  const combined = `${typeof rawCategory === "string" ? rawCategory : ""} ${name}`.toLowerCase();
+  if (/\b(library|libraries)\b/.test(combined)) return "library";
+  if (/\b(museum|science|discovery|planetarium)\b/.test(combined)) return "museum";
+  if (/\b(aquarium|zoo|wildlife|farm|nature center)\b/.test(combined)) return "aquarium_zoo";
+  if (/\b(indoor|play\s*caf[eé]|soft\s*play|play\s*space|gym|playroom)\b/.test(combined)) {
+    return "indoor_play";
+  }
+  if (/\b(playground|tot\s*lot|splash\s*pad)\b/.test(combined)) return "playground";
+  return "park";
+}
+
+function normalizeUrlHostname(urlStr: string): string | null {
+  try {
+    return new URL(urlStr).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
+function extractPoiKeywords(text: string): string[] {
+  return Array.from(
+    new Set(
+      text
+        .toLowerCase()
+        .replace(/[^a-z0-9\uac00-\ud7a3\s]/g, " ")
+        .split(/\s+/)
+        .filter((tok) => tok.length >= 3 && !GEMINI_URL_STOPWORDS.has(tok))
+    )
+  );
+}
+
+function matchGroundedWebsiteUrl(
+  name: string,
+  candidateUrl: string | null | undefined,
+  groundingChunks: GeminiGroundingChunk[]
+): string | null {
+  if (groundingChunks.length === 0) return null;
+
+  const safeCandidate = sanitizePlaceUrl(candidateUrl);
+  if (safeCandidate) {
+    const candidateHost = normalizeUrlHostname(safeCandidate);
+    const exactOrHostMatch = groundingChunks.some((chunk) => {
+      if (chunk.uri === safeCandidate) return true;
+      const chunkHost = normalizeUrlHostname(chunk.uri);
+      if (candidateHost && chunkHost && candidateHost === chunkHost) {
+        return true;
+      }
+      if (
+        candidateHost &&
+        candidateHost.includes(".") &&
+        chunk.title.toLowerCase().includes(candidateHost)
+      ) {
+        return true;
+      }
+      return false;
+    });
+    if (exactOrHostMatch) {
+      return safeCandidate;
+    }
+  }
+
+  const keywords = extractPoiKeywords(name);
+  if (keywords.length === 0) return null;
+
+  let bestUri: string | null = null;
+  let bestScore = 0;
+
+  for (const chunk of groundingChunks) {
+    const haystack = `${chunk.title} ${chunk.uri}`.toLowerCase();
+    let score = 0;
+    for (const kw of keywords) {
+      if (haystack.includes(kw)) {
+        score += 1;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestUri = chunk.uri;
+    }
+  }
+
+  return bestScore > 0 ? bestUri : null;
+}
+
+function parseJsonArrayFromText(rawText: string): unknown[] {
+  const trimmed = rawText.trim();
+  const fenceMatch = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(trimmed);
+  const unwrapped = fenceMatch ? fenceMatch[1].trim() : trimmed;
+
+  const attemptParse = (candidate: string): unknown[] | null => {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = attemptParse(unwrapped);
+  if (direct) return direct;
+
+  const firstBracket = unwrapped.indexOf("[");
+  const lastBracket = unwrapped.lastIndexOf("]");
+  if (firstBracket !== -1 && lastBracket > firstBracket) {
+    const sliced = attemptParse(unwrapped.slice(firstBracket, lastBracket + 1));
+    if (sliced) return sliced;
+  }
+
+  return [];
+}
+
+export async function discoverRealPoisWithGeminiSearch(
+  db: AppDatabase,
+  lat: number,
+  lng: number,
+  options: {
+    locationLabel: string;
+    apiKey?: string;
+    model?: string;
+    baseUrl?: string;
+    fetchImpl?: typeof fetch;
+    now?: number;
+  }
+): Promise<LocalPlace[]> {
+  const apiKey = (
+    options.apiKey ??
+    process.env.GEMINI_API_KEY ??
+    process.env.GOOGLE_API_KEY ??
+    ""
+  )
+    .trim()
+    .replace(/^["']|["']$/g, "");
+
+  const cleanLocation = options.locationLabel.trim();
+  if (!apiKey || !cleanLocation) {
+    return [];
+  }
+
+  const model =
+    options.model?.trim() ||
+    process.env.LLM_MODEL?.trim() ||
+    DEFAULT_GEMINI_SEARCH_MODEL;
+  const baseUrl = (options.baseUrl?.trim() || DEFAULT_GEMINI_BASE_URL).replace(
+    /\/$/,
+    ""
+  );
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const now = options.now ?? Date.now();
+  const areaKey = computeAreaKey(lat, lng);
+
+  const prompt = [
+    `Use Google Search RIGHT NOW to find 8 real, currently operating toddler-friendly places (age 1-3) in or within 25 minutes of ${cleanLocation}.`,
+    `Include BOTH:`,
+    `- INDOOR destinations: public library children's rooms, children's museums, aquariums, indoor play cafés, science centers.`,
+    `- OUTDOOR destinations: parks, playgrounds, zoos/farms.`,
+    `Do NOT include generic at-home activities.`,
+    `NEVER invent or guess a venue name or address — only include real places verified via Google Search.`,
+    `Return ONLY a strict JSON array (no prose, no markdown) with exact shape:`,
+    `[{"name":"Exact Official Venue Name","category":"playground"|"library"|"park"|"museum"|"indoor_play"|"aquarium_zoo","address":"Full Street Address, City, State ZIP","websiteUrl":"Official https:// URL from search results or null"}]`,
+  ].join("\n");
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), GEMINI_SEARCH_TIMEOUT_MS);
+
+  try {
+    const response = await fetchImpl(
+      `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          tools: [{ google_search: {} }],
+          generationConfig: {
+            temperature: 0.2,
+            maxOutputTokens: 2048,
+          },
+        }),
+        signal: controller.signal,
+      }
+    );
+
+    if (!response.ok) {
+      console.warn(
+        `[LittleHours Places] Gemini Search POI discovery failed with HTTP ${response.status} for "${cleanLocation}"`
+      );
+      return [];
+    }
+
+    const data = (await response.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string }> };
+        groundingMetadata?: {
+          groundingChunks?: Array<{
+            web?: { uri?: string; title?: string };
+          }>;
+        };
+      }>;
+    };
+
+    const rawText = (data.candidates?.[0]?.content?.parts ?? [])
+      .map((p) => (typeof p.text === "string" ? p.text : ""))
+      .join("")
+      .trim();
+
+    const parsedItems = rawText ? parseJsonArrayFromText(rawText) : [];
+    const rawChunks =
+      data.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+    const groundingChunks: GeminiGroundingChunk[] = rawChunks
+      .map((chunk) => ({
+        title: typeof chunk.web?.title === "string" ? chunk.web.title.trim() : "",
+        uri: sanitizePlaceUrl(chunk.web?.uri) ?? "",
+      }))
+      .filter((chunk) => Boolean(chunk.uri));
+
+    console.info(
+      `[LittleHours Places] Gemini Search POI discovery for "${cleanLocation}": ${parsedItems.length} items, ${groundingChunks.length} grounding chunks`
+    );
+
+    // Strict anti-hallucination check: only accept results grounded by Google Search chunks
+    if (groundingChunks.length === 0 || parsedItems.length === 0) {
+      return [];
+    }
+
+    const candidates: NormalizedPlaceCandidate[] = [];
+    const seenIds = new Set<string>();
+    const seenNames = new Set<string>();
+
+    for (const raw of parsedItems) {
+      if (!raw || typeof raw !== "object") continue;
+      const record = raw as Record<string, unknown>;
+      const name = typeof record.name === "string" ? record.name.trim() : "";
+      if (!name) continue;
+
+      const normName = normalizePlaceName(name);
+      const googlePlaceId = `gsearch:${areaKey}:${slugifyPlaceName(name)}`;
+      if (seenIds.has(googlePlaceId) || seenNames.has(normName)) continue;
+
+      const category = normalizeGeminiPoiCategory(record.category, name);
+      const address =
+        typeof record.address === "string" && record.address.trim()
+          ? record.address.trim()
+          : null;
+      const rawWebsiteUrl =
+        typeof record.websiteUrl === "string" ? record.websiteUrl : null;
+      const verifiedWebsiteUrl = matchGroundedWebsiteUrl(
+        name,
+        rawWebsiteUrl,
+        groundingChunks
+      );
+
+      const mapsQuery = address
+        ? `${name}, ${address}`
+        : `${name}, ${cleanLocation}`;
+      const mapsUrl = `https://www.google.com/maps/place/${encodeURIComponent(mapsQuery)}`;
+
+      seenIds.add(googlePlaceId);
+      seenNames.add(normName);
+
+      candidates.push({
+        googlePlaceId,
+        category,
+        name,
+        address,
+        lat,
+        lng,
+        rating: null,
+        userRatingCount: null,
+        openingHoursJson: null,
+        isOpenNow: null,
+        rawPayloadJson: JSON.stringify({
+          source: "gemini_search",
+          locationLabel: cleanLocation,
+          websiteUrl: verifiedWebsiteUrl,
+          mapsUrl,
+        }),
+      });
+    }
+
+    if (candidates.length === 0) {
+      return [];
+    }
+
+    return upsertCachedPlaces(
+      db,
+      areaKey,
+      lat,
+      lng,
+      candidates,
+      now,
+      "gemini_search"
+    );
+  } catch (error) {
+    console.warn(
+      `[LittleHours Places] Gemini Search POI discovery error for "${cleanLocation}":`,
+      error
+    );
+    return [];
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function mergeUniquePlaces(primary: LocalPlace[], secondary: LocalPlace[]): LocalPlace[] {
+  const merged: LocalPlace[] = [];
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+
+  for (const place of [...primary, ...secondary]) {
+    const normName = normalizePlaceName(place.name);
+    if (seenIds.has(place.googlePlaceId) || seenNames.has(normName)) {
+      continue;
+    }
+    seenIds.add(place.googlePlaceId);
+    seenNames.add(normName);
+    merged.push(place);
+  }
+
+  return merged.sort((a, b) => a.distanceMeters - b.distanceMeters);
+}
+
 export async function getNearbyPlaces(
   db: AppDatabase,
   lat: number,
@@ -865,6 +1264,8 @@ export async function getNearbyPlaces(
     now?: number;
     forceRefresh?: boolean;
     useOsmFallback?: boolean;
+    useGeminiSearchFallback?: boolean;
+    geminiApiKey?: string;
     allowMockFallback?: boolean;
     locationLabel?: string;
   }
@@ -901,6 +1302,8 @@ export async function getNearbyPlaces(
       : process.env.GOOGLE_PLACES_API_KEY
     )?.trim() ?? "";
 
+  let realPlaces: LocalPlace[] = [];
+
   if (resolvedApiKey.length > 0) {
     const settled = await Promise.allSettled(
       GOOGLE_CATEGORY_QUERIES.map((spec) =>
@@ -920,7 +1323,7 @@ export async function getNearbyPlaces(
     }
 
     if (deduped.size > 0) {
-      return upsertCachedPlaces(
+      realPlaces = upsertCachedPlaces(
         db,
         areaKey,
         lat,
@@ -932,11 +1335,31 @@ export async function getNearbyPlaces(
     }
   }
 
-  if (options?.useOsmFallback !== false) {
+  if (realPlaces.length === 0 && options?.useOsmFallback !== false) {
     const osmCandidates = await fetchOsmOverpassPlaces(lat, lng, fetchImpl);
     if (osmCandidates.length > 0) {
-      return upsertCachedPlaces(db, areaKey, lat, lng, osmCandidates, now, "osm");
+      realPlaces = upsertCachedPlaces(db, areaKey, lat, lng, osmCandidates, now, "osm");
     }
+  }
+
+  if (
+    realPlaces.length < 4 &&
+    options?.useGeminiSearchFallback !== false &&
+    options?.locationLabel?.trim()
+  ) {
+    const geminiPlaces = await discoverRealPoisWithGeminiSearch(db, lat, lng, {
+      locationLabel: options.locationLabel,
+      apiKey: options.geminiApiKey,
+      fetchImpl,
+      now,
+    });
+    if (geminiPlaces.length > 0) {
+      realPlaces = mergeUniquePlaces(realPlaces, geminiPlaces);
+    }
+  }
+
+  if (realPlaces.length > 0) {
+    return realPlaces;
   }
 
   if (!allowMockFallback) {

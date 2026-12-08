@@ -103,6 +103,10 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
 
   const activeRequestRef = useRef<AbortController | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const gpsFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const lastFetchSignatureRef = useRef<string | null>(null);
   const refreshNonceRef = useRef<number>(0);
   const dataRef = useRef<RecommendationResponse | null>(null);
   const localeRef = useRef<Locale>(locale);
@@ -160,22 +164,11 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
       isRefinement?: boolean;
       isRefreshShuffle?: boolean;
       childIdOverride?: number;
+      force?: boolean;
     }) => {
-      activeRequestRef.current?.abort();
-      const controller = new AbortController();
-      activeRequestRef.current = controller;
-
       const useRefine = opts?.isRefinement ?? false;
       const isShuffle = opts?.isRefreshShuffle ?? false;
-
-      if (useRefine) {
-        setRefining(true);
-      } else if (isShuffle) {
-        setRefreshing(true);
-      } else {
-        setLoading(true);
-      }
-      setError(null);
+      const force = opts?.force ?? false;
 
       const targetLoc =
         opts && "locationOverride" in opts
@@ -187,6 +180,28 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
           : activePromptRef.current;
       const targetLocale = opts?.localeOverride ?? localeRef.current;
       const targetChildId = opts?.childIdOverride ?? childRef.current?.id;
+
+      const targetCity =
+        targetLoc?.mode === "manual" && targetLoc.label ? targetLoc.label : "";
+      const signature = `${targetLoc?.lat.toFixed(2) ?? ""},${targetLoc?.lng.toFixed(2) ?? ""},${targetCity},${targetLocale},${targetPrompt?.trim() ?? ""},${targetChildId ?? ""}`;
+
+      if (!isShuffle && !force && lastFetchSignatureRef.current === signature) {
+        return;
+      }
+      lastFetchSignatureRef.current = signature;
+
+      activeRequestRef.current?.abort();
+      const controller = new AbortController();
+      activeRequestRef.current = controller;
+
+      if (useRefine) {
+        setRefining(true);
+      } else if (isShuffle) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      setError(null);
 
       let excludeIds: string[] | undefined;
       let excludeTitles: string[] | undefined;
@@ -268,6 +283,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
         }
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
+        lastFetchSignatureRef.current = null;
         setError(
           err instanceof Error
             ? err.message
@@ -285,16 +301,26 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
   );
 
   const requestGps = useCallback(
-    (silent = false) => {
+    (
+      silent = false,
+      options?: {
+        compareAgainst?: SavedLocation | null;
+        onResolved?: (nextLoc: SavedLocation) => void;
+        onError?: () => void;
+      }
+    ) => {
       if (typeof navigator === "undefined" || !("geolocation" in navigator)) {
         setGpsStatus("unavailable");
         if (!silent) {
           showToast(getDictionary(localeRef.current).toastGpsUnavailable);
         }
+        options?.onError?.();
         return;
       }
 
-      setGpsStatus("locating");
+      if (!silent || !options?.compareAgainst) {
+        setGpsStatus("locating");
+      }
       navigator.geolocation.getCurrentPosition(
         (position) => {
           const nextLoc: SavedLocation = {
@@ -306,6 +332,18 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
           persistLocation(nextLoc);
           setGpsStatus("granted");
           setLocationModalOpen(false);
+          if (options?.onResolved) {
+            options.onResolved(nextLoc);
+            return;
+          }
+          if (options?.compareAgainst) {
+            const movedEnough =
+              Math.abs(nextLoc.lat - options.compareAgainst.lat) > 0.01 ||
+              Math.abs(nextLoc.lng - options.compareAgainst.lng) > 0.01;
+            if (!movedEnough) {
+              return;
+            }
+          }
           void fetchRecommendations({ locationOverride: nextLoc });
         },
         () => {
@@ -313,6 +351,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
           if (!silent) {
             showToast(getDictionary(localeRef.current).toastGpsUnavailable);
           }
+          options?.onError?.();
         },
         {
           enableHighAccuracy: false,
@@ -324,7 +363,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
     [fetchRecommendations, persistLocation, showToast]
   );
 
-  // Instant load on open: restore stored locale & location, fetch immediately, and check GPS if no manual city saved
+  // Instant load on open: restore stored locale & location, deduplicating GPS + fallback fetches
   const didInitRef = useRef(false);
   useEffect(() => {
     if (didInitRef.current) return;
@@ -344,15 +383,51 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
         if (storedLoc.mode === "gps") {
           setGpsStatus("granted");
         }
+        void fetchRecommendations({
+          locationOverride: storedLoc,
+          promptOverride: null,
+          localeOverride: initialLocale,
+        });
+        if (storedLoc.mode === "gps") {
+          requestGps(true, { compareAgainst: storedLoc });
+        }
+        return;
       }
-      void fetchRecommendations({
-        locationOverride: storedLoc,
-        promptOverride: null,
-        localeOverride: initialLocale,
+
+      // No stored location yet: wait up to 900ms for GPS before falling back to default location
+      let fallbackFired = false;
+      const fireFallback = () => {
+        if (fallbackFired) return;
+        fallbackFired = true;
+        if (gpsFallbackTimerRef.current) {
+          clearTimeout(gpsFallbackTimerRef.current);
+          gpsFallbackTimerRef.current = null;
+        }
+        void fetchRecommendations({
+          locationOverride: null,
+          promptOverride: null,
+          localeOverride: initialLocale,
+        });
+      };
+
+      gpsFallbackTimerRef.current = setTimeout(fireFallback, 900);
+      requestGps(true, {
+        onResolved: (nextLoc) => {
+          fallbackFired = true;
+          if (gpsFallbackTimerRef.current) {
+            clearTimeout(gpsFallbackTimerRef.current);
+            gpsFallbackTimerRef.current = null;
+          }
+          void fetchRecommendations({
+            locationOverride: nextLoc,
+            promptOverride: null,
+            localeOverride: initialLocale,
+          });
+        },
+        onError: () => {
+          fireFallback();
+        },
       });
-      if (!storedLoc || storedLoc.mode === "gps") {
-        requestGps(true);
-      }
     });
   }, [fetchRecommendations, requestGps]);
 
@@ -360,6 +435,9 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
     return () => {
       activeRequestRef.current?.abort();
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (gpsFallbackTimerRef.current) {
+        clearTimeout(gpsFallbackTimerRef.current);
+      }
     };
   }, []);
 
@@ -430,7 +508,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
     setFeedbackItem(null);
     setHistoryRefreshKey((k) => k + 1);
     showToast(dict.toastSavedFeedback(result.rating, result.title));
-    void fetchRecommendations();
+    void fetchRecommendations({ force: true });
   };
 
   const handleProfileUpdated = (updatedChild: ChildProfileView) => {
@@ -438,7 +516,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
     childRef.current = updatedChild;
     const ageLabel = formatLocalizedAge(updatedChild.ageMonths, locale);
     showToast(dict.toastUpdatedProfile(updatedChild.name, ageLabel));
-    void fetchRecommendations({ childIdOverride: updatedChild.id });
+    void fetchRecommendations({ childIdOverride: updatedChild.id, force: true });
   };
 
   const activeItems = data?.buckets[activeBucket] ?? [];
@@ -649,7 +727,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
                       <p className="mt-0.5 text-xs text-muted">{error}</p>
                       <button
                         type="button"
-                        onClick={() => void fetchRecommendations()}
+                        onClick={() => void fetchRecommendations({ force: true })}
                         className="mt-2.5 inline-flex min-h-9 cursor-pointer items-center rounded-xl bg-terracotta px-3.5 py-1.5 text-xs font-semibold text-white"
                       >
                         {dict.tryAgain}
