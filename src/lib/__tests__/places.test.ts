@@ -7,6 +7,7 @@ import {
   formatDistanceLabel,
   getNearbyPlaces,
   haversineDistanceMeters,
+  verifyLiveWebsiteUrl,
 } from "@/lib/places";
 
 const openHandles: DatabaseHandle[] = [];
@@ -88,70 +89,72 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
     const { db } = createTestDb();
     const now = 1_700_000_000_000;
 
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          elements: [
-            {
-              type: "node",
-              id: 1001,
-              lat: 37.443,
-              lon: -122.142,
-              tags: {
-                leisure: "playground",
-                name: "Heritage Park Playground",
-                "addr:street": "Homer Ave",
-                "addr:city": "Palo Alto",
-                website: "javascript:alert(1)",
-              },
-            },
-            {
-              type: "way",
-              id: 2002,
-              center: { lat: 37.445, lon: -122.145 },
-              tags: {
-                leisure: "park",
-                name: "Rinconada Park",
-                "contact:website": "https://www.cityofpaloalto.org/parks/rinconada",
-              },
-            },
-            {
-              type: "node",
-              id: 3003,
-              lat: 37.446,
-              lon: -122.141,
-              tags: {
-                amenity: "library",
-                name: "Palo Alto Children's Library",
-                "addr:housenumber": "1276",
-                "addr:street": "Harriet St",
-                website: "https://library.cityofpaloalto.org/",
-              },
-            },
-            {
-              // Unnamed element should be skipped
-              type: "node",
-              id: 4004,
-              lat: 37.442,
-              lon: -122.143,
-              tags: {
-                leisure: "playground",
-              },
-            },
-            {
-              // Duplicate name further away should be deduplicated
-              type: "way",
-              id: 5005,
-              center: { lat: 37.452, lon: -122.15 },
-              tags: {
-                leisure: "park",
-                name: "Rinconada Park",
-              },
-            },
-          ],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      )
+    const overpassPayload = {
+      elements: [
+        {
+          type: "node",
+          id: 1001,
+          lat: 37.443,
+          lon: -122.142,
+          tags: {
+            leisure: "playground",
+            name: "Heritage Park Playground",
+            "addr:street": "Homer Ave",
+            "addr:city": "Palo Alto",
+            website: "javascript:alert(1)",
+          },
+        },
+        {
+          type: "way",
+          id: 2002,
+          center: { lat: 37.445, lon: -122.145 },
+          tags: {
+            leisure: "park",
+            name: "Rinconada Park",
+            "contact:website": "https://www.cityofpaloalto.org/parks/rinconada",
+          },
+        },
+        {
+          type: "node",
+          id: 3003,
+          lat: 37.446,
+          lon: -122.141,
+          tags: {
+            amenity: "library",
+            name: "Palo Alto Children's Library",
+            "addr:housenumber": "1276",
+            "addr:street": "Harriet St",
+            website: "https://library.cityofpaloalto.org/",
+          },
+        },
+        {
+          // Unnamed element should be skipped
+          type: "node",
+          id: 4004,
+          lat: 37.442,
+          lon: -122.143,
+          tags: {
+            leisure: "playground",
+          },
+        },
+        {
+          // Duplicate name further away should be deduplicated
+          type: "way",
+          id: 5005,
+          center: { lat: 37.452, lon: -122.15 },
+          tags: {
+            leisure: "park",
+            name: "Rinconada Park",
+          },
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
+      new Response(JSON.stringify(overpassPayload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
     );
 
     const first = await getNearbyPlaces(db, 37.4419, -122.143, {
@@ -189,8 +192,8 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
     expect(playground?.websiteUrl).toBeNull();
     expect(playground?.mapsUrl).toContain("/@37.443000,-122.142000,17z");
 
-    // Verify Overpass request
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Verify parallel Overpass mirror race
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(String(url)).toBe("https://overpass-api.de/api/interpreter");
     expect(init?.method).toBe("POST");
@@ -205,7 +208,7 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
 
     expect(second).toHaveLength(3);
     expect(second.every((p) => p.source === "cache")).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
     const cachedLibrary = second.find((p) => p.category === "library");
     expect(cachedLibrary?.websiteUrl).toBe("https://library.cityofpaloalto.org/");
@@ -530,15 +533,21 @@ describe("getNearbyPlaces with Gemini Google Search POI discovery", () => {
     expect(park?.category).toBe("park");
     expect(park?.websiteUrl).toBeNull();
 
-    // Verify Gemini call included google_search tool
+    // Verify Gemini call included google_search tool and temperature: 1.0
     const geminiCall = fetchMock.mock.calls.find(([u]) =>
       String(u).includes("generativelanguage.googleapis.com")
     );
     expect(geminiCall).toBeDefined();
     const geminiBody = JSON.parse(String(geminiCall?.[1]?.body ?? "{}")) as {
       tools?: unknown[];
+      generationConfig?: { temperature?: number };
+      contents?: Array<{ parts?: Array<{ text?: string }> }>;
     };
     expect(geminiBody.tools).toEqual([{ google_search: {} }]);
+    expect(geminiBody.generationConfig?.temperature).toBe(1.0);
+    expect(geminiBody.contents?.[0]?.parts?.[0]?.text).toContain(
+      new Date(now).toISOString().slice(0, 10)
+    );
 
     const callsAfterFirst = fetchMock.mock.calls.length;
 
@@ -559,44 +568,118 @@ describe("getNearbyPlaces with Gemini Google Search POI discovery", () => {
     ).toBe("https://www.coppelltx.gov/177/Library");
   });
 
-  it("rejects Gemini Search POI results when groundingChunks is empty (strict anti-hallucination)", async () => {
+  it("verifies live HTTP websites when groundingChunks is empty: keeps HTTP 200 venues and drops 404 or missing-URL venues", async () => {
     const { db } = createTestDb();
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          candidates: [
-            {
-              content: {
-                parts: [
-                  {
-                    text: JSON.stringify([
-                      {
-                        name: "Made Up Indoor Playland",
-                        category: "indoor_play",
-                        address: "123 Fake St, Coppell, TX",
-                        websiteUrl: "https://fake.example.com",
-                      },
-                    ]),
-                  },
-                ],
+    const now = 1_700_000_000_000;
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("generativelanguage.googleapis.com")) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify([
+                        {
+                          name: "Cozby Library and Community Commons",
+                          category: "library",
+                          address: "177 N Heartz Rd, Coppell, TX 75019",
+                          websiteUrl: "https://www.coppelltx.gov/177/Library",
+                        },
+                        {
+                          name: "Made Up Indoor Playland",
+                          category: "indoor_play",
+                          address: "123 Fake St, Coppell, TX",
+                          websiteUrl: "https://fake-broken-404.example.com",
+                        },
+                        {
+                          name: "Unverified Mystery Park",
+                          category: "park",
+                          address: "456 Unknown Way, Coppell, TX",
+                          websiteUrl: null,
+                        },
+                      ]),
+                    },
+                  ],
+                },
+                groundingMetadata: {
+                  groundingChunks: [],
+                  webSearchQueries: [],
+                },
               },
-              groundingMetadata: {
-                groundingChunks: [],
-              },
-            },
-          ],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      )
-    );
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (url === "https://www.coppelltx.gov/177/Library") {
+        expect(init?.method).toBe("HEAD");
+        return new Response(null, { status: 200 });
+      }
+
+      if (url === "https://fake-broken-404.example.com/") {
+        expect(init?.method).toBe("HEAD");
+        return new Response(null, { status: 404 });
+      }
+
+      return new Response("Not Found", { status: 404 });
+    });
 
     const results = await discoverRealPoisWithGeminiSearch(db, 32.9546, -97.015, {
       locationLabel: "Coppell, TX",
       apiKey: "test-gemini-key",
       fetchImpl: fetchMock,
-      now: 1_700_000_000_000,
+      now,
     });
 
-    expect(results).toEqual([]);
+    // Only the live HTTP 200 venue is kept and cached; 404 and null-URL venues are rejected
+    expect(results).toHaveLength(1);
+    expect(results[0]?.name).toBe("Cozby Library and Community Commons");
+    expect(results[0]?.websiteUrl).toBe("https://www.coppelltx.gov/177/Library");
+    expect(results[0]?.source).toBe("gemini_search");
+
+    // Verify Gemini call sent temperature: 1.0
+    const geminiCall = fetchMock.mock.calls.find(([u]) =>
+      String(u).includes("generativelanguage.googleapis.com")
+    );
+    const geminiBody = JSON.parse(String(geminiCall?.[1]?.body ?? "{}")) as {
+      generationConfig?: { temperature?: number };
+    };
+    expect(geminiBody.generationConfig?.temperature).toBe(1.0);
+  });
+
+  it("verifyLiveWebsiteUrl validates http/https URLs, retries GET on 405/403, and rejects 404 or unsafe protocols", async () => {
+    expect(await verifyLiveWebsiteUrl("javascript:alert(1)")).toBe(false);
+    expect(await verifyLiveWebsiteUrl("not-a-url")).toBe(false);
+
+    const head200 = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    expect(await verifyLiveWebsiteUrl("https://example.org/kids", head200)).toBe(true);
+    expect(head200).toHaveBeenCalledTimes(1);
+    expect(head200.mock.calls[0]?.[1]?.method).toBe("HEAD");
+
+    const head405ThenGet200 = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 405 }))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+    expect(
+      await verifyLiveWebsiteUrl("https://example.org/library", head405ThenGet200)
+    ).toBe(true);
+    expect(head405ThenGet200).toHaveBeenCalledTimes(2);
+    expect(head405ThenGet200.mock.calls[0]?.[1]?.method).toBe("HEAD");
+    expect(head405ThenGet200.mock.calls[1]?.[1]?.method).toBe("GET");
+
+    const head404 = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response(null, { status: 404 }));
+    expect(await verifyLiveWebsiteUrl("https://example.org/missing", head404)).toBe(
+      false
+    );
+    expect(head404).toHaveBeenCalledTimes(1);
   });
 });

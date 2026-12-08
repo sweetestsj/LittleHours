@@ -937,7 +937,7 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
         };
       };
       expect(bodyObj.tools).toEqual([{ google_search: {} }]);
-      expect(bodyObj.generationConfig?.temperature).toBe(0.7);
+      expect(bodyObj.generationConfig?.temperature).toBe(1.0);
       expect(bodyObj.generationConfig?.maxOutputTokens).toBe(8192);
       expect(bodyObj.generationConfig?.responseMimeType).toBeUndefined();
 

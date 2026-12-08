@@ -24,7 +24,9 @@ const GOOGLE_PLACES_FIELD_MASK = [
 
 const PLACES_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const PLACES_TIMEOUT_MS = 5_000;
-const OVERPASS_TIMEOUT_MS = 7_000;
+const OVERPASS_TIMEOUT_MS = 3_500;
+const LIVE_URL_VERIFY_TIMEOUT_MS = 2_500;
+const LIVE_URL_VERIFY_USER_AGENT = "LittleHours/0.1";
 const GEMINI_SEARCH_TIMEOUT_MS = 14_000;
 const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_GEMINI_SEARCH_MODEL = "gemini-3.5-flash-lite";
@@ -674,7 +676,7 @@ async function fetchOsmOverpassPlaces(
   fetchImpl: typeof fetch
 ): Promise<NormalizedPlaceCandidate[]> {
   const overpassQuery = [
-    "[out:json][timeout:6];",
+    "[out:json][timeout:4];",
     "(",
     `  nwr["leisure"="playground"]["name"](around:3000,${lat},${lng});`,
     `  nwr["leisure"="park"]["name"](around:3500,${lat},${lng});`,
@@ -684,30 +686,46 @@ async function fetchOsmOverpassPlaces(
     "out center 40;",
   ].join("\n");
 
+  const controllers: AbortController[] = [];
   let data: OverpassResponse | null = null;
-  for (const endpoint of OVERPASS_API_URLS) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), OVERPASS_TIMEOUT_MS);
-    try {
-      const response = await fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          "User-Agent": OSM_USER_AGENT,
-          Accept: "application/json",
-        },
-        body: new URLSearchParams({ data: overpassQuery }).toString(),
-        signal: controller.signal,
-      });
+  try {
+    data = await Promise.any(
+      OVERPASS_API_URLS.map(async (endpoint) => {
+        const controller = new AbortController();
+        controllers.push(controller);
+        const timeoutId = setTimeout(
+          () => controller.abort(),
+          OVERPASS_TIMEOUT_MS
+        );
+        try {
+          const response = await fetchImpl(endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+              "User-Agent": OSM_USER_AGENT,
+              Accept: "application/json",
+            },
+            body: new URLSearchParams({ data: overpassQuery }).toString(),
+            signal: controller.signal,
+          });
 
-      if (response.ok) {
-        data = (await response.json()) as OverpassResponse;
-        break;
-      }
-    } catch {
-      // try next Overpass mirror
-    } finally {
-      clearTimeout(timeoutId);
+          if (!response.ok) {
+            throw new Error(
+              `Overpass mirror ${endpoint} returned HTTP ${response.status}`
+            );
+          }
+
+          return (await response.json()) as OverpassResponse;
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      })
+    );
+  } catch {
+    return [];
+  } finally {
+    for (const controller of controllers) {
+      controller.abort();
     }
   }
 
@@ -1041,6 +1059,57 @@ function parseJsonArrayFromText(rawText: string): unknown[] {
   return [];
 }
 
+export async function verifyLiveWebsiteUrl(
+  url: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<boolean> {
+  const safeUrl = sanitizePlaceUrl(url);
+  if (!safeUrl) {
+    return false;
+  }
+
+  const probe = async (method: "HEAD" | "GET"): Promise<number | null> => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(
+      () => controller.abort(),
+      LIVE_URL_VERIFY_TIMEOUT_MS
+    );
+    try {
+      const response = await fetchImpl(safeUrl, {
+        method,
+        redirect: "follow",
+        headers: {
+          "User-Agent": LIVE_URL_VERIFY_USER_AGENT,
+        },
+        signal: controller.signal,
+      });
+      const status = response.status;
+      if (method === "GET") {
+        // Abort body read immediately once headers arrive
+        controller.abort();
+        response.body?.cancel().catch(() => {});
+      }
+      return status;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  };
+
+  const headStatus = await probe("HEAD");
+  if (headStatus !== null && headStatus >= 200 && headStatus <= 399) {
+    return true;
+  }
+
+  if (headStatus === 405 || headStatus === 403) {
+    const getStatus = await probe("GET");
+    return getStatus !== null && getStatus >= 200 && getStatus <= 399;
+  }
+
+  return false;
+}
+
 export async function discoverRealPoisWithGeminiSearch(
   db: AppDatabase,
   lat: number,
@@ -1079,16 +1148,17 @@ export async function discoverRealPoisWithGeminiSearch(
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? Date.now();
   const areaKey = computeAreaKey(lat, lng);
+  const todayDate = new Date(now).toISOString().slice(0, 10);
 
   const prompt = [
-    `Use Google Search RIGHT NOW to find 8 real, currently operating toddler-friendly places (age 1-3) in or within 25 minutes of ${cleanLocation}.`,
+    `Today is ${todayDate}. Use Google Search RIGHT NOW to check today's current operating hours, current library storytimes/events, and current official websites for 8 real, currently operating toddler-friendly places (age 1-3) in or within 25 minutes of ${cleanLocation}.`,
     `Include BOTH:`,
-    `- INDOOR destinations: public library children's rooms, children's museums, aquariums, indoor play cafés, science centers.`,
+    `- INDOOR destinations: public library children's rooms (with current storytime/event pages), children's museums, aquariums, indoor play cafés, science centers.`,
     `- OUTDOOR destinations: parks, playgrounds, zoos/farms.`,
     `Do NOT include generic at-home activities.`,
-    `NEVER invent or guess a venue name or address — only include real places verified via Google Search.`,
+    `NEVER invent or guess a venue name, address, or website URL — only include real places verified via Google Search with their current official websites.`,
     `Return ONLY a strict JSON array (no prose, no markdown) with exact shape:`,
-    `[{"name":"Exact Official Venue Name","category":"playground"|"library"|"park"|"museum"|"indoor_play"|"aquarium_zoo","address":"Full Street Address, City, State ZIP","websiteUrl":"Official https:// URL from search results or null"}]`,
+    `[{"name":"Exact Official Venue Name","category":"playground"|"library"|"park"|"museum"|"indoor_play"|"aquarium_zoo","address":"Full Street Address, City, State ZIP","websiteUrl":"Current official https:// URL from search results or null"}]`,
   ].join("\n");
 
   const controller = new AbortController();
@@ -1107,7 +1177,7 @@ export async function discoverRealPoisWithGeminiSearch(
           contents: [{ role: "user", parts: [{ text: prompt }] }],
           tools: [{ google_search: {} }],
           generationConfig: {
-            temperature: 0.2,
+            temperature: 1.0,
             maxOutputTokens: 2048,
           },
         }),
@@ -1126,6 +1196,7 @@ export async function discoverRealPoisWithGeminiSearch(
       candidates?: Array<{
         content?: { parts?: Array<{ text?: string }> };
         groundingMetadata?: {
+          webSearchQueries?: string[];
           groundingChunks?: Array<{
             web?: { uri?: string; title?: string };
           }>;
@@ -1141,6 +1212,9 @@ export async function discoverRealPoisWithGeminiSearch(
     const parsedItems = rawText ? parseJsonArrayFromText(rawText) : [];
     const rawChunks =
       data.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+    const webSearchQueries = (
+      data.candidates?.[0]?.groundingMetadata?.webSearchQueries ?? []
+    ).filter((q): q is string => typeof q === "string" && q.trim().length > 0);
     const groundingChunks: GeminiGroundingChunk[] = rawChunks
       .map((chunk) => ({
         title: typeof chunk.web?.title === "string" ? chunk.web.title.trim() : "",
@@ -1149,15 +1223,23 @@ export async function discoverRealPoisWithGeminiSearch(
       .filter((chunk) => Boolean(chunk.uri));
 
     console.info(
-      `[LittleHours Places] Gemini Search POI discovery for "${cleanLocation}": ${parsedItems.length} items, ${groundingChunks.length} grounding chunks`
+      `[LittleHours Places] Gemini Search POI discovery for "${cleanLocation}": ${parsedItems.length} items, ${groundingChunks.length} grounding chunks, ${webSearchQueries.length} webSearchQueries${webSearchQueries.length > 0 ? ` (${JSON.stringify(webSearchQueries)})` : ""}`
     );
 
-    // Strict anti-hallucination check: only accept results grounded by Google Search chunks
-    if (groundingChunks.length === 0 || parsedItems.length === 0) {
+    if (parsedItems.length === 0) {
       return [];
     }
 
-    const candidates: NormalizedPlaceCandidate[] = [];
+    interface ParsedPoiDraft {
+      googlePlaceId: string;
+      category: PlaceCategory;
+      name: string;
+      address: string | null;
+      rawWebsiteUrl: string | null;
+      mapsUrl: string;
+    }
+
+    const drafts: ParsedPoiDraft[] = [];
     const seenIds = new Set<string>();
     const seenNames = new Set<string>();
 
@@ -1178,12 +1260,6 @@ export async function discoverRealPoisWithGeminiSearch(
           : null;
       const rawWebsiteUrl =
         typeof record.websiteUrl === "string" ? record.websiteUrl : null;
-      const verifiedWebsiteUrl = matchGroundedWebsiteUrl(
-        name,
-        rawWebsiteUrl,
-        groundingChunks
-      );
-
       const mapsQuery = address
         ? `${name}, ${address}`
         : `${name}, ${cleanLocation}`;
@@ -1192,24 +1268,88 @@ export async function discoverRealPoisWithGeminiSearch(
       seenIds.add(googlePlaceId);
       seenNames.add(normName);
 
-      candidates.push({
+      drafts.push({
         googlePlaceId,
         category,
         name,
         address,
-        lat,
-        lng,
-        rating: null,
-        userRatingCount: null,
-        openingHoursJson: null,
-        isOpenNow: null,
-        rawPayloadJson: JSON.stringify({
-          source: "gemini_search",
-          locationLabel: cleanLocation,
-          websiteUrl: verifiedWebsiteUrl,
-          mapsUrl,
-        }),
+        rawWebsiteUrl,
+        mapsUrl,
       });
+    }
+
+    if (drafts.length === 0) {
+      return [];
+    }
+
+    let candidates: NormalizedPlaceCandidate[] = [];
+
+    if (groundingChunks.length > 0) {
+      candidates = drafts.map((draft) => {
+        const verifiedWebsiteUrl = matchGroundedWebsiteUrl(
+          draft.name,
+          draft.rawWebsiteUrl,
+          groundingChunks
+        );
+        return {
+          googlePlaceId: draft.googlePlaceId,
+          category: draft.category,
+          name: draft.name,
+          address: draft.address,
+          lat,
+          lng,
+          rating: null,
+          userRatingCount: null,
+          openingHoursJson: null,
+          isOpenNow: null,
+          rawPayloadJson: JSON.stringify({
+            source: "gemini_search",
+            locationLabel: cleanLocation,
+            websiteUrl: verifiedWebsiteUrl,
+            mapsUrl: draft.mapsUrl,
+          }),
+        };
+      });
+    } else {
+      const checks = await Promise.all(
+        drafts.map(async (draft) => {
+          const safeWebsiteUrl = sanitizePlaceUrl(draft.rawWebsiteUrl);
+          if (!safeWebsiteUrl) {
+            return null;
+          }
+          const isLive = await verifyLiveWebsiteUrl(safeWebsiteUrl, fetchImpl);
+          if (!isLive) {
+            return null;
+          }
+          const candidate: NormalizedPlaceCandidate = {
+            googlePlaceId: draft.googlePlaceId,
+            category: draft.category,
+            name: draft.name,
+            address: draft.address,
+            lat,
+            lng,
+            rating: null,
+            userRatingCount: null,
+            openingHoursJson: null,
+            isOpenNow: null,
+            rawPayloadJson: JSON.stringify({
+              source: "gemini_search",
+              locationLabel: cleanLocation,
+              websiteUrl: safeWebsiteUrl,
+              mapsUrl: draft.mapsUrl,
+            }),
+          };
+          return candidate;
+        })
+      );
+
+      const verifiedCandidates = checks.filter(
+        (c): c is NormalizedPlaceCandidate => c !== null
+      );
+      console.info(
+        `[LittleHours Places] Live-verified ${verifiedCandidates.length}/${parsedItems.length} Gemini POIs via HTTP check`
+      );
+      candidates = verifiedCandidates;
     }
 
     if (candidates.length === 0) {

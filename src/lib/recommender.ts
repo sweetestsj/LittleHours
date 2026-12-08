@@ -1591,7 +1591,7 @@ async function callLlmProvider(
             contents: [{ role: "user", parts: [{ text: prompt }] }],
             tools: [{ google_search: {} }],
             generationConfig: {
-              temperature: 0.7,
+              temperature: 1.0,
               maxOutputTokens: 8192,
             },
           }
