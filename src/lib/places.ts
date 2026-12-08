@@ -140,18 +140,38 @@ export function haversineDistanceMeters(
   return Math.round(EARTH_RADIUS_METERS * c);
 }
 
-export function formatDistanceLabel(meters: number): string {
-  const safeMeters = Math.max(0, meters);
-  const rawMiles = safeMeters / 1609.344;
-  const displayMiles = Math.max(0.1, Math.round(rawMiles * 10) / 10).toFixed(1);
+export function formatEstimatedDriveRange(minutes: number): string {
+  const safeMinutes = Math.round(minutes);
+  if (!Number.isFinite(safeMinutes) || safeMinutes <= 0) {
+    return "Nearby";
+  }
+  if (safeMinutes <= 7) return "~5–10 min drive";
+  if (safeMinutes <= 12) return "~10 min drive";
+  if (safeMinutes <= 18) return "~15 min drive";
+  if (safeMinutes <= 25) return "~20 min drive";
+  if (safeMinutes <= 35) return "~30 min drive";
+  if (safeMinutes <= 50) return "~45 min drive";
+  if (safeMinutes <= 70) return "~1 hr drive";
+  return "~1+ hr drive";
+}
 
-  if (safeMeters <= 1600) {
-    const walkMins = Math.max(1, Math.round(safeMeters / 80));
-    return `${displayMiles} mi · ${walkMins} min walk`;
+export function formatDistanceLabel(meters: number): string {
+  if (!Number.isFinite(meters) || meters <= 0) {
+    return "Nearby";
+  }
+  if (meters <= 600) {
+    return "~5 min walk";
+  }
+  if (meters <= 1100) {
+    return "~10 min walk";
+  }
+  if (meters <= 1600) {
+    return "~15 min walk";
   }
 
-  const driveMins = Math.max(3, Math.round(safeMeters / 480));
-  return `${displayMiles} mi · ${driveMins} min drive`;
+  // Estimate urban/suburban drive time (~27 mph average)
+  const driveMinutes = Math.round(meters / 1609.344 / 0.45);
+  return formatEstimatedDriveRange(Math.max(1, driveMinutes));
 }
 
 function isPlaceCategory(value: string): value is PlaceCategory {
@@ -271,11 +291,13 @@ function buildDefaultMapsUrl(input: {
 function extractUrlsFromRawPayload(row: PlaceCache): {
   websiteUrl: string | null;
   mapsUrl: string;
+  estimatedDriveMinutes: number | null;
 } {
   let websiteUrl: string | null = null;
   let mapsUrl: string | null = null;
   let isMock = row.googlePlaceId.startsWith("mock:");
   let locationLabel: string | undefined;
+  let estimatedDriveMinutes: number | null = null;
 
   if (row.rawPayloadJson) {
     try {
@@ -298,6 +320,13 @@ function extractUrlsFromRawPayload(row: PlaceCache): {
       if (typeof parsed.locationLabel === "string" && parsed.locationLabel.trim()) {
         locationLabel = parsed.locationLabel.trim();
       }
+      if (
+        typeof parsed.estimatedDriveMinutes === "number" &&
+        Number.isFinite(parsed.estimatedDriveMinutes) &&
+        parsed.estimatedDriveMinutes > 0
+      ) {
+        estimatedDriveMinutes = Math.round(parsed.estimatedDriveMinutes);
+      }
     } catch {
       // Ignore malformed cached payload
     }
@@ -316,6 +345,7 @@ function extractUrlsFromRawPayload(row: PlaceCache): {
         lat: row.lat,
         lng: row.lng,
       }),
+    estimatedDriveMinutes,
   };
 }
 
@@ -326,8 +356,28 @@ function mapCacheRowToLocalPlace(
   source: LocalPlace["source"]
 ): LocalPlace {
   const category = toPlaceCategory(row.category);
-  const distanceMeters = haversineDistanceMeters(originLat, originLng, row.lat, row.lng);
-  const { websiteUrl, mapsUrl } = extractUrlsFromRawPayload(row);
+  const rawDistanceMeters = haversineDistanceMeters(
+    originLat,
+    originLng,
+    row.lat,
+    row.lng
+  );
+  const { websiteUrl, mapsUrl, estimatedDriveMinutes } =
+    extractUrlsFromRawPayload(row);
+
+  let distanceMeters = rawDistanceMeters;
+  let distanceLabel: string;
+
+  if (row.googlePlaceId.startsWith("gsearch:") && rawDistanceMeters < 50) {
+    if (estimatedDriveMinutes !== null && estimatedDriveMinutes > 0) {
+      distanceMeters = estimatedDriveMinutes * 700;
+      distanceLabel = formatEstimatedDriveRange(estimatedDriveMinutes);
+    } else {
+      distanceLabel = "In your area";
+    }
+  } else {
+    distanceLabel = formatDistanceLabel(distanceMeters);
+  }
 
   return {
     id: row.id,
@@ -338,7 +388,7 @@ function mapCacheRowToLocalPlace(
     lat: row.lat,
     lng: row.lng,
     distanceMeters,
-    distanceLabel: formatDistanceLabel(distanceMeters),
+    distanceLabel,
     rating: row.rating,
     userRatingCount: row.userRatingCount,
     isOpenNow: row.isOpenNow,
@@ -1151,14 +1201,16 @@ export async function discoverRealPoisWithGeminiSearch(
   const todayDate = new Date(now).toISOString().slice(0, 10);
 
   const prompt = [
-    `Today is ${todayDate}. Use Google Search RIGHT NOW to check today's current operating hours, current library storytimes/events, and current official websites for 8 real, currently operating toddler-friendly places (age 1-3) in or within 25 minutes of ${cleanLocation}.`,
-    `Include BOTH:`,
-    `- INDOOR destinations: public library children's rooms (with current storytime/event pages), children's museums, aquariums, indoor play cafés, science centers.`,
-    `- OUTDOOR destinations: parks, playgrounds, zoos/farms.`,
-    `Do NOT include generic at-home activities.`,
+    `Today is ${todayDate}. Use Google Search RIGHT NOW to check today's current operating hours, current library storytimes/events, and current official websites for 12 real, currently operating toddler-friendly places (age 1-3) accessible from ${cleanLocation}.`,
+    `Span all three distance/duration tiers:`,
+    `- Quick nearby spots (~5–15 min away): local playgrounds, neighborhood parks, public library children's rooms (with current storytime/event pages).`,
+    `- 1–2 hour outings (~15–30 min away): indoor play cafés, nature centers, larger parks, local children's museums.`,
+    `- Half/full-day metro destinations (up to ~45–60 min drive): major children's museums, aquariums, zoos, farms, science centers.`,
+    `Include BOTH indoor and outdoor destinations. Do NOT include generic at-home activities.`,
     `NEVER invent or guess a venue name, address, or website URL — only include real places verified via Google Search with their current official websites.`,
+    `Include an integer "driveMinutes" estimate from ${cleanLocation} for every venue.`,
     `Return ONLY a strict JSON array (no prose, no markdown) with exact shape:`,
-    `[{"name":"Exact Official Venue Name","category":"playground"|"library"|"park"|"museum"|"indoor_play"|"aquarium_zoo","address":"Full Street Address, City, State ZIP","websiteUrl":"Current official https:// URL from search results or null"}]`,
+    `[{"name":"Exact Official Venue Name","category":"playground"|"library"|"park"|"museum"|"indoor_play"|"aquarium_zoo","address":"Full Street Address, City, State ZIP","websiteUrl":"Current official https:// URL from search results or null","driveMinutes":15}]`,
   ].join("\n");
 
   const controller = new AbortController();
@@ -1178,7 +1230,7 @@ export async function discoverRealPoisWithGeminiSearch(
           tools: [{ google_search: {} }],
           generationConfig: {
             temperature: 1.0,
-            maxOutputTokens: 2048,
+            maxOutputTokens: 3072,
           },
         }),
         signal: controller.signal,
@@ -1237,6 +1289,7 @@ export async function discoverRealPoisWithGeminiSearch(
       address: string | null;
       rawWebsiteUrl: string | null;
       mapsUrl: string;
+      estimatedDriveMinutes: number | null;
     }
 
     const drafts: ParsedPoiDraft[] = [];
@@ -1260,6 +1313,20 @@ export async function discoverRealPoisWithGeminiSearch(
           : null;
       const rawWebsiteUrl =
         typeof record.websiteUrl === "string" ? record.websiteUrl : null;
+      const rawDriveMinutes =
+        typeof record.driveMinutes === "number"
+          ? record.driveMinutes
+          : typeof record.driveMinutes === "string" && record.driveMinutes.trim()
+            ? Number(record.driveMinutes)
+            : typeof record.estimatedDriveMinutes === "number"
+              ? record.estimatedDriveMinutes
+              : null;
+      const estimatedDriveMinutes =
+        rawDriveMinutes !== null &&
+        Number.isFinite(rawDriveMinutes) &&
+        rawDriveMinutes > 0
+          ? Math.min(180, Math.max(1, Math.round(rawDriveMinutes)))
+          : null;
       const mapsQuery = address
         ? `${name}, ${address}`
         : `${name}, ${cleanLocation}`;
@@ -1275,6 +1342,7 @@ export async function discoverRealPoisWithGeminiSearch(
         address,
         rawWebsiteUrl,
         mapsUrl,
+        estimatedDriveMinutes,
       });
     }
 
@@ -1307,6 +1375,7 @@ export async function discoverRealPoisWithGeminiSearch(
             locationLabel: cleanLocation,
             websiteUrl: verifiedWebsiteUrl,
             mapsUrl: draft.mapsUrl,
+            estimatedDriveMinutes: draft.estimatedDriveMinutes,
           }),
         };
       });
@@ -1337,6 +1406,7 @@ export async function discoverRealPoisWithGeminiSearch(
               locationLabel: cleanLocation,
               websiteUrl: safeWebsiteUrl,
               mapsUrl: draft.mapsUrl,
+              estimatedDriveMinutes: draft.estimatedDriveMinutes,
             }),
           };
           return candidate;
@@ -1482,8 +1552,12 @@ export async function getNearbyPlaces(
     }
   }
 
+  const hasGeminiSearchPlaces = realPlaces.some((p) =>
+    p.googlePlaceId.startsWith("gsearch:")
+  );
   if (
-    realPlaces.length < 4 &&
+    realPlaces.length < 6 &&
+    !hasGeminiSearchPlaces &&
     options?.useGeminiSearchFallback !== false &&
     options?.locationLabel?.trim()
   ) {

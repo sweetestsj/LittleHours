@@ -600,14 +600,14 @@ function placeToCandidate(
     ])
   );
 
-  const openBit =
+  const openSuffix =
     place.isOpenNow === true
-      ? "Currently open"
+      ? " (open now)"
       : place.isOpenNow === false
-        ? "Currently closed"
-        : place.openStatusLabel;
+        ? " (currently closed)"
+        : "";
 
-  const whyItFits = `${place.distanceLabel} away (${openBit.toLowerCase()}) — ${meta.whyPhrase} for a ${childAgeMonths}-month-old.`;
+  const whyItFits = `${place.distanceLabel}${openSuffix} — ${meta.whyPhrase} for a ${childAgeMonths}-month-old.`;
   const links = buildPlaceLinks({
     name: place.name,
     address: place.address,
@@ -623,9 +623,7 @@ function placeToCandidate(
     activityId: null,
     placeCacheId: place.id,
     title: place.name,
-    description: place.address
-      ? `${meta.descriptionPrefix} Located at ${place.address}.`
-      : meta.descriptionPrefix,
+    description: meta.descriptionPrefix,
     whyItFits,
     timeBucket: place.suggestedBucket,
     setting,
@@ -1054,7 +1052,7 @@ function selectBalancedBucketItems(
   const chosen: CandidateMeta[] = [];
   const chosenIds = new Set<string>();
 
-  // When outings are practical, include up to 2 viable real places (preferring indoor POIs in cold/rainy weather and places with websites)
+  // When outings are practical, include up to 3 viable real places (preferring indoor POIs in cold/rainy weather and places with websites)
   if (!outingsImpractical) {
     const viablePlaces = sorted
       .filter(
@@ -1076,7 +1074,7 @@ function selectBalancedBucketItems(
         return a.item.title.localeCompare(b.item.title);
       });
 
-    for (const place of viablePlaces.slice(0, 2)) {
+    for (const place of viablePlaces.slice(0, 3)) {
       chosen.push(place);
       chosenIds.add(place.item.id);
     }
@@ -1089,12 +1087,17 @@ function selectBalancedBucketItems(
     chosenIds.add(candidate.item.id);
   }
 
-  // Always keep at least one at-home / generic option if available
+  // Keep 1 at-home / generic fallback when fewer than 4 POIs fill the bucket
+  const placeCount = chosen.filter((c) => c.item.sourceType === "place").length;
   const hasGeneric = chosen.some((c) => c.item.sourceType === "generic");
-  if (!hasGeneric) {
+  if (!hasGeneric && placeCount < MAX_ITEMS_PER_BUCKET) {
     const bestGeneric = sorted.find((c) => c.item.sourceType === "generic");
     if (bestGeneric) {
-      chosen[chosen.length - 1] = bestGeneric;
+      if (chosen.length < MAX_ITEMS_PER_BUCKET) {
+        chosen.push(bestGeneric);
+      } else {
+        chosen[chosen.length - 1] = bestGeneric;
+      }
     }
   }
 
@@ -1309,7 +1312,7 @@ function buildLlmPrompt(
 
   const mixInstruction = outingsImpractical
     ? `Mix requirement: Because the parent explicitly requested indoor/at-home only, prioritize 3 creative, concrete at-home ideas ("sourceType":"custom") per bucket and only include an indoor local outing if genuinely practical.`
-    : `Mix requirement (PRIORITIZE REAL POIs FIRST): In "one_hour", "two_hours", and "half_full_day", return 2 real grounded POIs ("sourceType":"place") with official websites FIRST + 1 inventive at-home idea ("sourceType":"custom"). In "quick", return 1–2 real nearby POIs ("sourceType":"place") FIRST + 1–2 quick at-home ideas ("sourceType":"custom"). Keep each description concise (1–2 short sentences, under 180 chars) and each whyItFits under 120 chars.`;
+    : `Mix requirement — Prioritize real POIs: return 2–3 real grounded POIs ("sourceType":"place") with official websites FIRST + at most 1 at-home idea ("sourceType":"custom") per bucket! Keep each description concise (1–2 short sentences, under 180 chars) and each whyItFits under 120 chars.`;
 
   const languageInstructions = isKorean
     ? [
@@ -1342,6 +1345,7 @@ function buildLlmPrompt(
     `- NEVER invent or guess a venue name, address, or website URL. Every "place" must be a real place found via Google Search or listed in "Real nearby places grounding" below.`,
     `- Be specific, vivid, and non-generic. Never suggest vague clichés like "play with toys" or "go to a park".`,
     `- Each "description" must be a concrete, actionable 2-sentence parent guide: exact setup steps, playful twist, what to bring, or what to do there.`,
+    `- Do NOT repeat the street address inside 'description' (put the full street address in the 'address' field only).`,
     `- Each "whyItFits" must be a tailored 1-sentence reason referencing ${input.childName}'s age (${input.childAgeMonths} months), today's weather, mood, or ${locationLabel}.`,
     `- You may EITHER suggest real grounded local outings ("sourceType":"place") found via Google Search and brand-new at-home ideas ("sourceType":"custom"), OR adapt/reference a strong candidate from the grounding list below by keeping its "id".`,
     mixInstruction,

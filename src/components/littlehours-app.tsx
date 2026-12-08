@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { TIME_BUCKETS, type TimeBucket } from "@/db/schema";
 import {
+  BUCKET_STORAGE_KEY,
   formatLocalizedAge,
   getDictionary,
   LOCALE_STORAGE_KEY,
@@ -76,9 +77,22 @@ function readStoredLocation(): SavedLocation | null {
   return null;
 }
 
+function readStoredBucket(): TimeBucket {
+  if (typeof window === "undefined") return "one_hour";
+  try {
+    const saved = window.localStorage.getItem(BUCKET_STORAGE_KEY);
+    if (saved && (TIME_BUCKETS as readonly string[]).includes(saved)) {
+      return saved as TimeBucket;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "one_hour";
+}
+
 export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
   const [activeTab, setActiveTab] = useState<ActiveTab>("ideas");
-  const [activeBucket, setActiveBucket] = useState<TimeBucket>("quick");
+  const [activeBucket, setActiveBucket] = useState<TimeBucket>("one_hour");
   const [locale, setLocale] = useState<Locale>("en");
 
   const [child, setChild] = useState<ChildProfileView | null>(initialChild);
@@ -371,12 +385,16 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
 
     const initialLocale = readStoredLocale();
     const storedLoc = readStoredLocation();
+    const storedBucket = readStoredBucket();
     localeRef.current = initialLocale;
     savedLocationRef.current = storedLoc;
 
     void Promise.resolve().then(() => {
       if (initialLocale !== "en") {
         setLocale(initialLocale);
+      }
+      if (storedBucket !== "one_hour") {
+        setActiveBucket(storedBucket);
       }
       if (storedLoc) {
         setSavedLocation(storedLoc);
@@ -439,6 +457,24 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
         clearTimeout(gpsFallbackTimerRef.current);
       }
     };
+  }, []);
+
+  const handleSelectBucket = useCallback((bucket: TimeBucket) => {
+    setActiveBucket(bucket);
+    try {
+      window.localStorage.setItem(BUCKET_STORAGE_KEY, bucket);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleSelectForFeedback = useCallback((item: RecommendationItem) => {
+    setFeedbackItem(item);
+    try {
+      window.localStorage.setItem(BUCKET_STORAGE_KEY, item.timeBucket);
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
   const handleLocaleToggle = (nextLocale: Locale) => {
@@ -688,7 +724,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
                         key={bucketId}
                         type="button"
                         aria-pressed={isSelected}
-                        onClick={() => setActiveBucket(bucketId)}
+                        onClick={() => handleSelectBucket(bucketId)}
                         className={
                           isSelected
                             ? "flex min-h-13 cursor-pointer flex-col items-center justify-center rounded-2xl bg-terracotta px-3 py-2 text-white shadow-[0_2px_8px_rgba(200,98,59,0.24)] transition-all"
@@ -788,7 +824,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
                           locale={locale}
                           item={item}
                           childAgeMonths={childAgeMonths}
-                          onSelectForFeedback={setFeedbackItem}
+                          onSelectForFeedback={handleSelectForFeedback}
                         />
                       ))}
 

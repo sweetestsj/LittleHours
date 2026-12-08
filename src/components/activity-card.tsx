@@ -1,9 +1,7 @@
 "use client";
 
-import { useState } from "react";
 import {
   CheckCircle2,
-  ChevronDown,
   Clock,
   ExternalLink,
   Globe,
@@ -51,7 +49,6 @@ export function ActivityCard({
   childAgeMonths,
   onSelectForFeedback,
 }: ActivityCardProps) {
-  const [expanded, setExpanded] = useState(false);
   const dict = getDictionary(locale);
   const t = dict.card;
 
@@ -76,7 +73,11 @@ export function ActivityCard({
   const hasDetails =
     item.materials.length > 0 ||
     Boolean(item.address) ||
-    item.tags.length > 0;
+    item.tags.length > 0 ||
+    isPlace;
+  const mapQuery = item.address
+    ? `${item.title}, ${item.address}`
+    : item.title;
 
   const headerBandClass = isPlace
     ? "bg-sage/10 border-b border-sage/15"
@@ -251,68 +252,62 @@ export function ActivityCard({
           </div>
         )}
 
-        {/* Expandable details section */}
+        {/* Always-visible details, address & embedded map */}
         {hasDetails && (
-          <div className="mt-2.5">
-            <button
-              type="button"
-              onClick={() => setExpanded((prev) => !prev)}
-              aria-expanded={expanded}
-              className="flex min-h-11 w-full items-center justify-between rounded-2xl px-2 text-xs font-semibold text-muted transition hover:bg-linen hover:text-ink"
-            >
-              <span>
-                {isPlace ? t.detailsOutingToggle : t.detailsToggle}
-              </span>
-              <ChevronDown
-                className={`h-4 w-4 shrink-0 transition-transform duration-200 ${
-                  expanded ? "rotate-180" : ""
-                }`}
-                aria-hidden
-              />
-            </button>
+          <div className="mt-3.5 space-y-2.5 rounded-2xl border border-warm-border/70 bg-linen/70 p-3">
+            {item.address && (
+              <div
+                aria-label={t.addressLabel}
+                className="flex items-start gap-2 text-xs font-medium text-ink"
+              >
+                <MapPin
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-terracotta"
+                  aria-hidden
+                />
+                <span className="leading-snug">{item.address}</span>
+              </div>
+            )}
 
-            {expanded && (
-              <div className="mt-1.5 space-y-2.5 rounded-2xl border border-warm-border/70 bg-linen/60 p-3 text-xs">
-                {item.address && (
-                  <div className="flex items-start gap-2 text-ink/90">
-                    <MapPin
-                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-terracotta"
-                      aria-hidden
-                    />
-                    <span>{item.address}</span>
-                  </div>
-                )}
+            {item.materials.length > 0 && (
+              <div>
+                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted">
+                  {t.materialsLabel}
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {item.materials.map((material) => (
+                    <span
+                      key={material}
+                      className="rounded-full border border-warm-border bg-card px-2.5 py-0.5 text-xs font-medium text-ink"
+                    >
+                      {material}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
 
-                {item.materials.length > 0 && (
-                  <div>
-                    <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted">
-                      {t.detailsToggle}
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {item.materials.map((material) => (
-                        <span
-                          key={material}
-                          className="rounded-full border border-warm-border bg-card px-2.5 py-1 text-xs font-medium text-ink"
-                        >
-                          {material}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
+            {item.tags.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {item.tags.map((tag) => (
+                  <span
+                    key={tag}
+                    className="rounded-full border border-warm-border/80 bg-sand/70 px-2 py-0.5 text-[11px] font-medium text-muted"
+                  >
+                    #{formatTagLabel(tag)}
+                  </span>
+                ))}
+              </div>
+            )}
 
-                {item.tags.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {item.tags.map((tag) => (
-                      <span
-                        key={tag}
-                        className="rounded-full border border-warm-border/80 bg-sand/70 px-2.5 py-0.5 text-[11px] font-medium text-muted"
-                      >
-                        {formatTagLabel(tag)}
-                      </span>
-                    ))}
-                  </div>
-                )}
+            {isPlace && (
+              <div className="overflow-hidden rounded-xl border border-warm-border bg-sand/50">
+                <iframe
+                  title={`${item.title} — ${dict.card.mapPreviewTitle}`}
+                  src={`https://maps.google.com/maps?q=${encodeURIComponent(mapQuery)}&z=14&output=embed`}
+                  loading="lazy"
+                  referrerPolicy="no-referrer-when-downgrade"
+                  className="h-40 w-full border-0"
+                />
               </div>
             )}
           </div>

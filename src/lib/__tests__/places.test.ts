@@ -5,6 +5,7 @@ import {
   computeAreaKey,
   discoverRealPoisWithGeminiSearch,
   formatDistanceLabel,
+  formatEstimatedDriveRange,
   getNearbyPlaces,
   haversineDistanceMeters,
   verifyLiveWebsiteUrl,
@@ -39,9 +40,28 @@ describe("places geo helpers", () => {
     expect(meters).toBeLessThan(1550);
   });
 
-  it("formats walking and driving distance labels", () => {
-    expect(formatDistanceLabel(480)).toBe("0.3 mi · 6 min walk");
-    expect(formatDistanceLabel(3862)).toBe("2.4 mi · 8 min drive");
+  it("formats realistic walking and driving travel-time range labels", () => {
+    expect(formatDistanceLabel(0)).toBe("Nearby");
+    expect(formatDistanceLabel(480)).toBe("~5 min walk");
+    expect(formatDistanceLabel(950)).toBe("~10 min walk");
+    expect(formatDistanceLabel(1500)).toBe("~15 min walk");
+    expect(formatDistanceLabel(3862)).toBe("~5–10 min drive");
+    expect(formatDistanceLabel(8000)).toBe("~10 min drive");
+    expect(formatDistanceLabel(12000)).toBe("~15 min drive");
+    expect(formatDistanceLabel(16000)).toBe("~20 min drive");
+    expect(formatDistanceLabel(24000)).toBe("~30 min drive");
+    expect(formatDistanceLabel(34000)).toBe("~45 min drive");
+    expect(formatDistanceLabel(45000)).toBe("~1 hr drive");
+    expect(formatDistanceLabel(60000)).toBe("~1+ hr drive");
+
+    expect(formatEstimatedDriveRange(5)).toBe("~5–10 min drive");
+    expect(formatEstimatedDriveRange(10)).toBe("~10 min drive");
+    expect(formatEstimatedDriveRange(15)).toBe("~15 min drive");
+    expect(formatEstimatedDriveRange(22)).toBe("~20 min drive");
+    expect(formatEstimatedDriveRange(30)).toBe("~30 min drive");
+    expect(formatEstimatedDriveRange(45)).toBe("~45 min drive");
+    expect(formatEstimatedDriveRange(60)).toBe("~1 hr drive");
+    expect(formatEstimatedDriveRange(85)).toBe("~1+ hr drive");
   });
 });
 
@@ -460,12 +480,14 @@ describe("getNearbyPlaces with Gemini Google Search POI discovery", () => {
                           category: "library",
                           address: "177 N Heartz Rd, Coppell, TX 75019",
                           websiteUrl: "https://www.coppelltx.gov/177/Library",
+                          driveMinutes: 8,
                         },
                         {
                           name: "Perot Museum of Nature and Science",
                           category: "museum",
                           address: "2201 N Field St, Dallas, TX 75201",
                           websiteUrl: "https://hallucinated-perot.example.com",
+                          driveMinutes: 30,
                         },
                         {
                           name: "Andrew Brown Park East",
@@ -513,10 +535,14 @@ describe("getNearbyPlaces with Gemini Google Search POI discovery", () => {
     expect(first).toHaveLength(3);
     expect(first.every((p) => p.source === "gemini_search")).toBe(true);
     expect(first.every((p) => p.googlePlaceId.startsWith("gsearch:32.95,-97.02:"))).toBe(true);
+    expect(first.every((p) => !p.distanceLabel.includes("0.1 mi"))).toBe(true);
+    expect(first.every((p) => !p.distanceLabel.includes("1 min walk"))).toBe(true);
 
     const cozby = first.find((p) => p.name === "Cozby Library and Community Commons");
     expect(cozby?.category).toBe("library");
     expect(cozby?.isOutdoor).toBe(false);
+    expect(cozby?.distanceLabel).toBe("~10 min drive");
+    expect(cozby?.distanceMeters).toBe(5600);
     expect(cozby?.websiteUrl).toBe("https://www.coppelltx.gov/177/Library");
     expect(cozby?.mapsUrl).toBe(
       `https://www.google.com/maps/place/${encodeURIComponent("Cozby Library and Community Commons, 177 N Heartz Rd, Coppell, TX 75019")}`
@@ -526,14 +552,18 @@ describe("getNearbyPlaces with Gemini Google Search POI discovery", () => {
     const perot = first.find((p) => p.name === "Perot Museum of Nature and Science");
     expect(perot?.category).toBe("museum");
     expect(perot?.isOutdoor).toBe(false);
+    expect(perot?.distanceLabel).toBe("~30 min drive");
+    expect(perot?.distanceMeters).toBe(21000);
+    expect(perot?.suggestedBucket).toBe("half_full_day");
     expect(perot?.websiteUrl).toBe("https://www.perotmuseum.org/");
 
-    // Unmatched hallucinated URL stripped cleanly to null
+    // Unmatched hallucinated URL stripped cleanly to null; missing driveMinutes falls back to "In your area"
     const park = first.find((p) => p.name === "Andrew Brown Park East");
     expect(park?.category).toBe("park");
+    expect(park?.distanceLabel).toBe("In your area");
     expect(park?.websiteUrl).toBeNull();
 
-    // Verify Gemini call included google_search tool and temperature: 1.0
+    // Verify Gemini call included google_search tool, temperature: 1.0, 12 POIs, and driveMinutes
     const geminiCall = fetchMock.mock.calls.find(([u]) =>
       String(u).includes("generativelanguage.googleapis.com")
     );
@@ -545,13 +575,14 @@ describe("getNearbyPlaces with Gemini Google Search POI discovery", () => {
     };
     expect(geminiBody.tools).toEqual([{ google_search: {} }]);
     expect(geminiBody.generationConfig?.temperature).toBe(1.0);
-    expect(geminiBody.contents?.[0]?.parts?.[0]?.text).toContain(
-      new Date(now).toISOString().slice(0, 10)
-    );
+    const promptText = geminiBody.contents?.[0]?.parts?.[0]?.text ?? "";
+    expect(promptText).toContain(new Date(now).toISOString().slice(0, 10));
+    expect(promptText).toContain("12 real, currently operating");
+    expect(promptText).toContain('"driveMinutes"');
 
     const callsAfterFirst = fetchMock.mock.calls.length;
 
-    // Second call serves from SQLite cache with no additional network calls
+    // Second call serves from SQLite cache with no additional network calls and preserves drive ranges
     const second = await getNearbyPlaces(db, 32.9546, -97.015, {
       apiKey: "",
       geminiApiKey: "test-gemini-key",
@@ -562,10 +593,21 @@ describe("getNearbyPlaces with Gemini Google Search POI discovery", () => {
 
     expect(second).toHaveLength(3);
     expect(second.every((p) => p.source === "cache")).toBe(true);
+    expect(second.every((p) => !p.distanceLabel.includes("0.1 mi"))).toBe(true);
+    expect(second.every((p) => !p.distanceLabel.includes("1 min walk"))).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(callsAfterFirst);
     expect(
       second.find((p) => p.name === "Cozby Library and Community Commons")?.websiteUrl
     ).toBe("https://www.coppelltx.gov/177/Library");
+    expect(
+      second.find((p) => p.name === "Cozby Library and Community Commons")?.distanceLabel
+    ).toBe("~10 min drive");
+    expect(
+      second.find((p) => p.name === "Perot Museum of Nature and Science")?.distanceLabel
+    ).toBe("~30 min drive");
+    expect(
+      second.find((p) => p.name === "Andrew Brown Park East")?.distanceLabel
+    ).toBe("In your area");
   });
 
   it("verifies live HTTP websites when groundingChunks is empty: keeps HTTP 200 venues and drops 404 or missing-URL venues", async () => {

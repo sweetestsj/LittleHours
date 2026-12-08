@@ -3,6 +3,7 @@ import type { Locale, TimeOfDay } from "./types";
 
 export const LOCALE_STORAGE_KEY = "littlehours_locale";
 export const LOCATION_STORAGE_KEY = "littlehours_location";
+export const BUCKET_STORAGE_KEY = "littlehours_bucket";
 
 export interface SavedLocation {
   lat: number;
@@ -57,6 +58,9 @@ export interface Dictionary {
     linkSearch: string;
     detailsToggle: string;
     detailsOutingToggle: string;
+    mapPreviewTitle: string;
+    materialsLabel: string;
+    addressLabel: string;
     rateCta: string;
   };
   feedback: {
@@ -190,6 +194,9 @@ const EN: Dictionary = {
     linkSearch: "Events & Hours",
     detailsToggle: "What you'll need",
     detailsOutingToggle: "Details & address",
+    mapPreviewTitle: "Map",
+    materialsLabel: "What you'll need",
+    addressLabel: "Address",
     rateCta: "We did this · Rate it",
   },
   feedback: {
@@ -333,6 +340,9 @@ const KO: Dictionary = {
     linkSearch: "일정·운영시간",
     detailsToggle: "준비물 보기",
     detailsOutingToggle: "주소 및 상세",
+    mapPreviewTitle: "지도 미리보기",
+    materialsLabel: "준비물",
+    addressLabel: "주소",
     rateCta: "이거 했어요 · 평가하기",
   },
   feedback: {
