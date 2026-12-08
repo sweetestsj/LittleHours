@@ -66,7 +66,7 @@ function makeSamplePlaces(): LocalPlace[] {
       lat: 37.776,
       lng: -122.419,
       distanceMeters: 450,
-      distanceLabel: "0.3 mi · 6 min walk",
+      distanceLabel: "~5 min walk",
       rating: 4.8,
       userRatingCount: 220,
       isOpenNow: true,
@@ -84,7 +84,7 @@ function makeSamplePlaces(): LocalPlace[] {
       lat: 37.777,
       lng: -122.418,
       distanceMeters: 700,
-      distanceLabel: "0.4 mi · 9 min walk",
+      distanceLabel: "~10 min walk",
       rating: 4.9,
       userRatingCount: 340,
       isOpenNow: true,
@@ -102,7 +102,7 @@ function makeSamplePlaces(): LocalPlace[] {
       lat: 37.82,
       lng: -122.46,
       distanceMeters: 6200,
-      distanceLabel: "3.9 mi · 14 min drive",
+      distanceLabel: "~10 min drive",
       rating: 4.8,
       userRatingCount: 510,
       isOpenNow: true,
@@ -120,7 +120,7 @@ function makeSamplePlaces(): LocalPlace[] {
       lat: 37.81,
       lng: -122.45,
       distanceMeters: 5400,
-      distanceLabel: "3.4 mi · 12 min drive",
+      distanceLabel: "~10 min drive",
       rating: 4.9,
       userRatingCount: 980,
       isOpenNow: true,
@@ -138,7 +138,7 @@ function makeSamplePlaces(): LocalPlace[] {
       lat: 37.75,
       lng: -122.49,
       distanceMeters: 4800,
-      distanceLabel: "3.0 mi · 11 min drive",
+      distanceLabel: "~5–10 min drive",
       rating: 4.9,
       userRatingCount: 1500,
       isOpenNow: false,
@@ -356,6 +356,108 @@ describe("rankRecommendations (deterministic mode)", () => {
       ).length;
       expect(freshCount).toBeGreaterThanOrEqual(2);
       expect(firstQuickIds).not.toContain(secondQuickIds[0]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("prioritizes 3 real POIs first per bucket with 1 at-home fallback, omits redundant street address from description, and formats clean whyItFits", async () => {
+    const { db, sqlite } = createDatabase(":memory:");
+    try {
+      seedDatabase(db);
+      const allActivities = db.select().from(activities).all();
+
+      const threeOneHourPlaces: LocalPlace[] = [
+        {
+          id: 301,
+          googlePlaceId: "gsearch:32.95,-97.02:cozby-library",
+          name: "Cozby Library and Community Commons",
+          category: "library",
+          address: "177 N Heartz Rd, Coppell, TX 75019",
+          lat: 32.9546,
+          lng: -97.015,
+          distanceMeters: 5600,
+          distanceLabel: "~10 min drive",
+          rating: 4.8,
+          userRatingCount: 310,
+          isOpenNow: null,
+          openStatusLabel: "Hours unavailable",
+          suggestedBucket: "one_hour",
+          isOutdoor: false,
+          websiteUrl: "https://www.coppelltx.gov/177/Library",
+          mapsUrl: "https://www.google.com/maps/place/Cozby+Library",
+          source: "gemini_search",
+        },
+        {
+          id: 302,
+          googlePlaceId: "gsearch:32.95,-97.02:play-street-museum",
+          name: "Play Street Museum",
+          category: "indoor_play",
+          address: "2940 Justin Rd, Highland Village, TX 75077",
+          lat: 32.9546,
+          lng: -97.015,
+          distanceMeters: 10500,
+          distanceLabel: "~15 min drive",
+          rating: 4.9,
+          userRatingCount: 420,
+          isOpenNow: true,
+          openStatusLabel: "Open now",
+          suggestedBucket: "one_hour",
+          isOutdoor: false,
+          websiteUrl: "https://www.playstreetmuseum.com/",
+          mapsUrl: "https://www.google.com/maps/place/Play+Street+Museum",
+          source: "gemini_search",
+        },
+        {
+          id: 303,
+          googlePlaceId: "gsearch:32.95,-97.02:andrew-brown-playground",
+          name: "Andrew Brown Park East Playground",
+          category: "playground",
+          address: "260 Parkway Blvd, Coppell, TX 75019",
+          lat: 32.9546,
+          lng: -97.015,
+          distanceMeters: 4200,
+          distanceLabel: "~5–10 min drive",
+          rating: 4.7,
+          userRatingCount: 260,
+          isOpenNow: true,
+          openStatusLabel: "Open now",
+          suggestedBucket: "one_hour",
+          isOutdoor: true,
+          websiteUrl: "https://www.coppelltx.gov/parks",
+          mapsUrl: "https://www.google.com/maps/place/Andrew+Brown+Park+East",
+          source: "gemini_search",
+        },
+      ];
+
+      const result = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        weather: makeWeather(),
+        timeOfDay: "morning",
+        activities: allActivities,
+        places: threeOneHourPlaces,
+        learning: makeEmptyLearning(),
+        locationLabel: "Coppell, TX",
+      });
+
+      expect(result.buckets.one_hour).toHaveLength(4);
+      // First 3 items are the 3 real POIs, 4th item is the at-home fallback
+      expect(
+        result.buckets.one_hour.slice(0, 3).every((i) => i.sourceType === "place")
+      ).toBe(true);
+      expect(result.buckets.one_hour[3]?.sourceType).toBe("generic");
+
+      // Descriptions omit redundant street address while keeping address on the item
+      const cozby = result.buckets.one_hour.find(
+        (i) => i.title === "Cozby Library and Community Commons"
+      );
+      expect(cozby).toBeDefined();
+      expect(cozby?.address).toBe("177 N Heartz Rd, Coppell, TX 75019");
+      expect(cozby?.description).not.toContain("Located at");
+      expect(cozby?.description).not.toContain("177 N Heartz Rd");
+      expect(cozby?.whyItFits).toMatch(/^~10 min drive — /);
+      expect(cozby?.whyItFits).not.toContain("away");
     } finally {
       sqlite.close();
     }
@@ -947,6 +1049,8 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
       expect(promptText).toContain("Old Playground Walk");
       expect(promptText).toContain("exact official venue name + full street address");
       expect(promptText).toContain('real official "websiteUrl"');
+      expect(promptText).toContain("Prioritize real POIs: return 2–3 real grounded POIs");
+      expect(promptText).toContain("Do NOT repeat the street address inside 'description'");
 
       expect(result.provider).toBe("gemini:gemini-3.5-flash-lite");
 
@@ -1556,7 +1660,7 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
           lat: 32.9551,
           lng: -97.0082,
           distanceMeters: 640,
-          distanceLabel: "0.4 mi · 8 min walk",
+          distanceLabel: "~10 min walk",
           rating: 4.8,
           userRatingCount: 310,
           isOpenNow: true,
@@ -1576,7 +1680,7 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
           lat: 32.7872,
           lng: -96.8067,
           distanceMeters: 4200,
-          distanceLabel: "2.6 mi · 9 min drive",
+          distanceLabel: "~10 min drive",
           rating: 4.9,
           userRatingCount: 1800,
           isOpenNow: true,
@@ -1596,7 +1700,7 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
           lat: 32.956,
           lng: -97.01,
           distanceMeters: 500,
-          distanceLabel: "0.3 mi · 6 min walk",
+          distanceLabel: "~5 min walk",
           rating: 4.7,
           userRatingCount: 120,
           isOpenNow: true,
