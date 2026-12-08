@@ -207,6 +207,11 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
       activeRequestRef.current?.abort();
       const controller = new AbortController();
       activeRequestRef.current = controller;
+      let timedOut = false;
+      const clientTimeout = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 35_000);
 
       if (useRefine) {
         setRefining(true);
@@ -296,7 +301,16 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
           showToast(getDictionary(targetLocale).toastRefreshed);
         }
       } catch (err) {
-        if ((err as Error).name === "AbortError") return;
+        if ((err as Error).name === "AbortError") {
+          if (timedOut) {
+            lastFetchSignatureRef.current = null;
+            setError("Request timed out — tap Try again.");
+            setLoading(false);
+            setRefining(false);
+            setRefreshing(false);
+          }
+          return;
+        }
         lastFetchSignatureRef.current = null;
         setError(
           err instanceof Error
@@ -304,6 +318,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
             : "Something went wrong loading ideas."
         );
       } finally {
+        clearTimeout(clientTimeout);
         if (!controller.signal.aborted) {
           setLoading(false);
           setRefining(false);
@@ -377,12 +392,9 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
     [fetchRecommendations, persistLocation, showToast]
   );
 
-  // Instant load on open: restore stored locale & location, deduplicating GPS + fallback fetches
-  const didInitRef = useRef(false);
+  // Instant load on open: restore stored locale & location, Strict-Mode-safe
   useEffect(() => {
-    if (didInitRef.current) return;
-    didInitRef.current = true;
-
+    let cancelled = false;
     const initialLocale = readStoredLocale();
     const storedLoc = readStoredLocation();
     const storedBucket = readStoredBucket();
@@ -390,6 +402,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
     savedLocationRef.current = storedLoc;
 
     void Promise.resolve().then(() => {
+      if (cancelled) return;
       if (initialLocale !== "en") {
         setLocale(initialLocale);
       }
@@ -405,6 +418,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
           locationOverride: storedLoc,
           promptOverride: null,
           localeOverride: initialLocale,
+          force: true,
         });
         if (storedLoc.mode === "gps") {
           requestGps(true, { compareAgainst: storedLoc });
@@ -415,7 +429,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
       // No stored location yet: wait up to 900ms for GPS before falling back to default location
       let fallbackFired = false;
       const fireFallback = () => {
-        if (fallbackFired) return;
+        if (cancelled || fallbackFired) return;
         fallbackFired = true;
         if (gpsFallbackTimerRef.current) {
           clearTimeout(gpsFallbackTimerRef.current);
@@ -425,12 +439,14 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
           locationOverride: null,
           promptOverride: null,
           localeOverride: initialLocale,
+          force: true,
         });
       };
 
       gpsFallbackTimerRef.current = setTimeout(fireFallback, 900);
       requestGps(true, {
         onResolved: (nextLoc) => {
+          if (cancelled) return;
           fallbackFired = true;
           if (gpsFallbackTimerRef.current) {
             clearTimeout(gpsFallbackTimerRef.current);
@@ -440,6 +456,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
             locationOverride: nextLoc,
             promptOverride: null,
             localeOverride: initialLocale,
+            force: true,
           });
         },
         onError: () => {
@@ -447,17 +464,18 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
         },
       });
     });
-  }, [fetchRecommendations, requestGps]);
 
-  useEffect(() => {
     return () => {
+      cancelled = true;
+      lastFetchSignatureRef.current = null;
       activeRequestRef.current?.abort();
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (gpsFallbackTimerRef.current) {
         clearTimeout(gpsFallbackTimerRef.current);
+        gpsFallbackTimerRef.current = null;
       }
     };
-  }, []);
+  }, [fetchRecommendations, requestGps]);
 
   const handleSelectBucket = useCallback((bucket: TimeBucket) => {
     setActiveBucket(bucket);
