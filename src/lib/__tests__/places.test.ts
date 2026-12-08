@@ -3,6 +3,7 @@ import { createDatabase, type DatabaseHandle } from "@/db";
 import { placesCache } from "@/db/schema";
 import {
   computeAreaKey,
+  discoverRealPoisWithGeminiSearch,
   formatDistanceLabel,
   getNearbyPlaces,
   haversineDistanceMeters,
@@ -221,6 +222,7 @@ describe("getNearbyPlaces with OpenStreetMap Overpass API", () => {
       apiKey: "",
       fetchImpl: fetchMock,
       locationLabel: "Palo Alto",
+      useGeminiSearchFallback: false,
       now: 1_700_000_000_000,
     });
 
@@ -351,6 +353,7 @@ describe("getNearbyPlaces with Google Places API (New)", () => {
     const places = await getNearbyPlaces(db, 37.7749, -122.4194, {
       apiKey: "test-google-key",
       fetchImpl: fetchMock,
+      useGeminiSearchFallback: false,
       now: 1_700_000_000_000,
     });
 
@@ -424,5 +427,176 @@ describe("getNearbyPlaces with Google Places API (New)", () => {
     expect(park?.mapsUrl).toBe(
       `https://www.google.com/maps/place/${encodeURIComponent("Andrew Brown Park East, 260 Parkway Blvd, Coppell, TX 75019")}/@32.961200,-97.004500,17z`
     );
+  });
+});
+
+describe("getNearbyPlaces with Gemini Google Search POI discovery", () => {
+  it("falls back to Gemini Search when Overpass returns empty, verifies groundingChunks URLs, caches with gsearch: prefix, and serves cache on 2nd call", async () => {
+    const { db } = createTestDb();
+    const now = 1_700_000_000_000;
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("overpass")) {
+        return new Response(JSON.stringify({ elements: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("generativelanguage.googleapis.com")) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify([
+                        {
+                          name: "Cozby Library and Community Commons",
+                          category: "library",
+                          address: "177 N Heartz Rd, Coppell, TX 75019",
+                          websiteUrl: "https://www.coppelltx.gov/177/Library",
+                        },
+                        {
+                          name: "Perot Museum of Nature and Science",
+                          category: "museum",
+                          address: "2201 N Field St, Dallas, TX 75201",
+                          websiteUrl: "https://hallucinated-perot.example.com",
+                        },
+                        {
+                          name: "Andrew Brown Park East",
+                          category: "park",
+                          address: "260 Parkway Blvd, Coppell, TX 75019",
+                          websiteUrl: "https://unverified-fake-park.example.com",
+                        },
+                      ]),
+                    },
+                  ],
+                },
+                groundingMetadata: {
+                  groundingChunks: [
+                    {
+                      web: {
+                        title: "Cozby Library and Community Commons | Coppell, TX",
+                        uri: "https://www.coppelltx.gov/177/Library",
+                      },
+                    },
+                    {
+                      web: {
+                        title: "Perot Museum of Nature and Science - Moody Family Children's Museum",
+                        uri: "https://www.perotmuseum.org/",
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("Unexpected URL", { status: 500 });
+    });
+
+    const first = await getNearbyPlaces(db, 32.9546, -97.015, {
+      apiKey: "",
+      geminiApiKey: "test-gemini-key",
+      locationLabel: "Coppell, TX",
+      fetchImpl: fetchMock,
+      now,
+    });
+
+    expect(first).toHaveLength(3);
+    expect(first.every((p) => p.source === "gemini_search")).toBe(true);
+    expect(first.every((p) => p.googlePlaceId.startsWith("gsearch:32.95,-97.02:"))).toBe(true);
+
+    const cozby = first.find((p) => p.name === "Cozby Library and Community Commons");
+    expect(cozby?.category).toBe("library");
+    expect(cozby?.isOutdoor).toBe(false);
+    expect(cozby?.websiteUrl).toBe("https://www.coppelltx.gov/177/Library");
+    expect(cozby?.mapsUrl).toBe(
+      `https://www.google.com/maps/place/${encodeURIComponent("Cozby Library and Community Commons, 177 N Heartz Rd, Coppell, TX 75019")}`
+    );
+
+    // Hallucinated URL replaced with keyword-matched grounding chunk URI
+    const perot = first.find((p) => p.name === "Perot Museum of Nature and Science");
+    expect(perot?.category).toBe("museum");
+    expect(perot?.isOutdoor).toBe(false);
+    expect(perot?.websiteUrl).toBe("https://www.perotmuseum.org/");
+
+    // Unmatched hallucinated URL stripped cleanly to null
+    const park = first.find((p) => p.name === "Andrew Brown Park East");
+    expect(park?.category).toBe("park");
+    expect(park?.websiteUrl).toBeNull();
+
+    // Verify Gemini call included google_search tool
+    const geminiCall = fetchMock.mock.calls.find(([u]) =>
+      String(u).includes("generativelanguage.googleapis.com")
+    );
+    expect(geminiCall).toBeDefined();
+    const geminiBody = JSON.parse(String(geminiCall?.[1]?.body ?? "{}")) as {
+      tools?: unknown[];
+    };
+    expect(geminiBody.tools).toEqual([{ google_search: {} }]);
+
+    const callsAfterFirst = fetchMock.mock.calls.length;
+
+    // Second call serves from SQLite cache with no additional network calls
+    const second = await getNearbyPlaces(db, 32.9546, -97.015, {
+      apiKey: "",
+      geminiApiKey: "test-gemini-key",
+      locationLabel: "Coppell, TX",
+      fetchImpl: fetchMock,
+      now: now + 60_000,
+    });
+
+    expect(second).toHaveLength(3);
+    expect(second.every((p) => p.source === "cache")).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(callsAfterFirst);
+    expect(
+      second.find((p) => p.name === "Cozby Library and Community Commons")?.websiteUrl
+    ).toBe("https://www.coppelltx.gov/177/Library");
+  });
+
+  it("rejects Gemini Search POI results when groundingChunks is empty (strict anti-hallucination)", async () => {
+    const { db } = createTestDb();
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify([
+                      {
+                        name: "Made Up Indoor Playland",
+                        category: "indoor_play",
+                        address: "123 Fake St, Coppell, TX",
+                        websiteUrl: "https://fake.example.com",
+                      },
+                    ]),
+                  },
+                ],
+              },
+              groundingMetadata: {
+                groundingChunks: [],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const results = await discoverRealPoisWithGeminiSearch(db, 32.9546, -97.015, {
+      locationLabel: "Coppell, TX",
+      apiKey: "test-gemini-key",
+      fetchImpl: fetchMock,
+      now: 1_700_000_000_000,
+    });
+
+    expect(results).toEqual([]);
   });
 });

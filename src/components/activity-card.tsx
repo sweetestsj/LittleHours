@@ -56,7 +56,8 @@ export function ActivityCard({
   const t = dict.card;
 
   const isPlace = item.sourceType === "place";
-  const isCustom = item.sourceType === "custom";
+  const isAtHome = item.sourceType === "generic" && item.setting === "indoor";
+  const isFreshIdea = !isPlace && !isAtHome;
   const sortedLinks = [...(item.links ?? [])].sort(
     (a, b) => LINK_SORT_PRIORITY[a.kind] - LINK_SORT_PRIORITY[b.kind]
   );
@@ -79,7 +80,7 @@ export function ActivityCard({
 
   const headerBandClass = isPlace
     ? "bg-sage/10 border-b border-sage/15"
-    : isCustom
+    : isFreshIdea
       ? "bg-amber/12 border-b border-amber/20"
       : "bg-terracotta/8 border-b border-terracotta/15";
 
@@ -151,15 +152,15 @@ export function ActivityCard({
           </>
         ) : (
           <>
-            {isCustom ? (
-              <span className="inline-flex items-center gap-1 rounded-full bg-amber px-2.5 py-1 text-[11px] font-semibold text-ink shadow-2xs">
-                <Sparkles className="h-3 w-3 shrink-0" aria-hidden />
-                {t.aiIdea}
-              </span>
-            ) : (
+            {isAtHome ? (
               <span className="inline-flex items-center gap-1 rounded-full bg-terracotta/15 px-2.5 py-1 text-[11px] font-semibold text-terracotta">
                 <Home className="h-3 w-3 shrink-0" aria-hidden />
                 {t.atHome}
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber px-2.5 py-1 text-[11px] font-semibold text-ink shadow-2xs">
+                <Sparkles className="h-3 w-3 shrink-0" aria-hidden />
+                {t.aiIdea}
               </span>
             )}
             <span

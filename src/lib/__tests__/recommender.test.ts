@@ -1529,4 +1529,213 @@ describe("rankRecommendations (true generative + locally-grounded Gemini mode)",
       sqlite.close();
     }
   });
+
+  it("ranks real indoor POIs FIRST ahead of at-home DIY activities even in cold weather (36°F, outdoorFriendly: false)", async () => {
+    const { db, sqlite } = createDatabase(":memory:");
+    try {
+      seedDatabase(db);
+      const allActivities = db.select().from(activities).all();
+
+      const coldWeather = makeWeather({
+        temperatureF: 36,
+        temperatureC: 2,
+        apparentTemperatureF: 31,
+        condition: "cold",
+        summary: "36°F · Cold",
+        outdoorFriendly: false,
+        advisory: "Chilly outside — bundle up or pick an indoor spot",
+      });
+
+      const placesWithWebsites: LocalPlace[] = [
+        {
+          id: 201,
+          googlePlaceId: "gsearch:32.95,-97.02:cozby-library",
+          name: "Cozby Library and Community Commons",
+          category: "library",
+          address: "177 N Heartz Rd, Coppell, TX 75019",
+          lat: 32.9551,
+          lng: -97.0082,
+          distanceMeters: 640,
+          distanceLabel: "0.4 mi · 8 min walk",
+          rating: 4.8,
+          userRatingCount: 310,
+          isOpenNow: true,
+          openStatusLabel: "Open now",
+          suggestedBucket: "one_hour",
+          isOutdoor: false,
+          websiteUrl: "https://www.coppelltx.gov/177/Library",
+          mapsUrl: "https://www.google.com/maps/place/Cozby+Library",
+          source: "gemini_search",
+        },
+        {
+          id: 202,
+          googlePlaceId: "gsearch:32.95,-97.02:perot-museum",
+          name: "Perot Museum of Nature and Science",
+          category: "museum",
+          address: "2201 N Field St, Dallas, TX 75201",
+          lat: 32.7872,
+          lng: -96.8067,
+          distanceMeters: 4200,
+          distanceLabel: "2.6 mi · 9 min drive",
+          rating: 4.9,
+          userRatingCount: 1800,
+          isOpenNow: true,
+          openStatusLabel: "Open now",
+          suggestedBucket: "half_full_day",
+          isOutdoor: false,
+          websiteUrl: "https://www.perotmuseum.org/",
+          mapsUrl: "https://www.google.com/maps/place/Perot+Museum",
+          source: "gemini_search",
+        },
+        {
+          id: 203,
+          googlePlaceId: "gsearch:32.95,-97.02:chilly-playground",
+          name: "Windy Hill Outdoor Playground",
+          category: "playground",
+          address: "500 Wind Way, Coppell, TX 75019",
+          lat: 32.956,
+          lng: -97.01,
+          distanceMeters: 500,
+          distanceLabel: "0.3 mi · 6 min walk",
+          rating: 4.7,
+          userRatingCount: 120,
+          isOpenNow: true,
+          openStatusLabel: "Open now",
+          suggestedBucket: "one_hour",
+          isOutdoor: true,
+          websiteUrl: "https://www.coppelltx.gov/parks",
+          mapsUrl: "https://www.google.com/maps/place/Windy+Hill+Playground",
+          source: "gemini_search",
+        },
+      ];
+
+      // 1) Deterministic ranker in cold weather (36°F): indoor POIs rank FIRST ahead of at-home DIY
+      const deterministicResult = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        locationLabel: "Coppell, TX",
+        weather: coldWeather,
+        timeOfDay: "morning",
+        activities: allActivities,
+        places: placesWithWebsites,
+        learning: makeEmptyLearning(),
+      });
+
+      expect(deterministicResult.buckets.one_hour[0]?.sourceType).toBe("place");
+      expect(deterministicResult.buckets.one_hour[0]?.title).toBe(
+        "Cozby Library and Community Commons"
+      );
+      expect(deterministicResult.buckets.one_hour[0]?.setting).toBe("indoor");
+      expect(
+        deterministicResult.buckets.one_hour.map((i) => i.title)
+      ).not.toContain("Windy Hill Outdoor Playground");
+
+      expect(deterministicResult.buckets.half_full_day[0]?.sourceType).toBe("place");
+      expect(deterministicResult.buckets.half_full_day[0]?.title).toBe(
+        "Perot Museum of Nature and Science"
+      );
+      expect(deterministicResult.buckets.half_full_day[0]?.setting).toBe("indoor");
+
+      // 2) Grounded Gemini mode in cold weather: prompt includes chilly/wet indoor-POI directive,
+      //    and indoor POI with website ranks ahead of outdoor POI and at-home custom DIY
+      const mockedFetch = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        buckets: {
+                          one_hour: [
+                            {
+                              sourceType: "custom",
+                              title: "Living Room Masking-Tape Road",
+                              description: "Tape a quick road across the rug for toy cars.",
+                              whyItFits: "Warm indoor DIY.",
+                              setting: "indoor",
+                            },
+                            {
+                              sourceType: "place",
+                              title: "Windy Hill Outdoor Playground",
+                              description: "Bundle up for a quick swing session.",
+                              whyItFits: "Close by.",
+                              setting: "outdoor",
+                              address: "500 Wind Way, Coppell, TX 75019",
+                              websiteUrl: "https://www.coppelltx.gov/parks",
+                            },
+                            {
+                              sourceType: "place",
+                              title: "Cozby Library and Community Commons",
+                              description: "Warm up in the children's wing with board books and wooden trains.",
+                              whyItFits: "Cozy indoor outing for a 36°F morning.",
+                              setting: "indoor",
+                              address: "177 N Heartz Rd, Coppell, TX 75019",
+                              websiteUrl: "https://www.coppelltx.gov/177/Library",
+                            },
+                          ],
+                        },
+                      }),
+                    },
+                  ],
+                },
+                groundingMetadata: {
+                  groundingChunks: [
+                    {
+                      web: {
+                        title: "Cozby Library and Community Commons",
+                        uri: "https://www.coppelltx.gov/177/Library",
+                      },
+                    },
+                    {
+                      web: {
+                        title: "Coppell Parks",
+                        uri: "https://www.coppelltx.gov/parks",
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+      const geminiResult = await rankRecommendations({
+        childAgeMonths: 22,
+        childName: "Leo",
+        locationLabel: "Coppell, TX",
+        weather: coldWeather,
+        timeOfDay: "morning",
+        activities: allActivities,
+        places: placesWithWebsites,
+        learning: makeEmptyLearning(),
+        llmConfig: {
+          provider: "gemini",
+          apiKey: "test-gemini-key",
+          model: "gemini-3.5-flash-lite",
+        },
+        fetchImpl: mockedFetch,
+      });
+
+      const [, init] = mockedFetch.mock.calls[0]!;
+      const bodyStr = String(init?.body ?? "");
+      expect(bodyStr).toContain("Weather is chilly/wet — prioritize REAL INDOOR POIs");
+
+      // Indoor POI (Tier 0) -> Outdoor POI (Tier 1.5) -> At-home DIY (Tier 2)
+      expect(geminiResult.buckets.one_hour[0]?.title).toBe(
+        "Cozby Library and Community Commons"
+      );
+      expect(geminiResult.buckets.one_hour[1]?.title).toBe(
+        "Windy Hill Outdoor Playground"
+      );
+      expect(geminiResult.buckets.one_hour[2]?.title).toBe(
+        "Living Room Masking-Tape Road"
+      );
+    } finally {
+      sqlite.close();
+    }
+  });
 });
