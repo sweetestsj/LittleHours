@@ -219,12 +219,27 @@ Keep LittleHours bound to `127.0.0.1:4370` and publish it through a [Cloudflare 
 
 No ports need to be opened on your home router, and no authentication code needs to be added to LittleHours.
 
-### Option 2: Tailscale Funnel + Reverse Proxy / App Auth
-If you want to expose LittleHours publicly via `tailscale funnel`:
-- Put a reverse proxy with authentication (such as **Caddy** with `basic_auth` or **Authelia**) in front of `http://127.0.0.1:4370`, **or**
-- Add Next.js session/middleware authentication (`src/middleware.ts`) before running `tailscale funnel`.
+### Option 2: Tailscale Funnel + Built-in Passcode Gate (1-Command Public Sharing)
+LittleHours now includes a built-in configurable passcode gate (`APP_PASSCODE=0208` by default) with brute-force rate limiting and 30-day signed `HttpOnly` session cookies — so you can safely share it over the public internet via **Tailscale Funnel** without adding an external reverse proxy:
 
-> **Warning:** Never run `tailscale funnel` directly against `http://127.0.0.1:4370` without an authentication layer in front of it, as Funnel makes the endpoint reachable by anyone on the public internet.
+```bash
+tailscale funnel --bg http://127.0.0.1:4370
+tailscale funnel status
+```
+
+Anyone visiting your public `https://<mac-mini-name>.<your-tailnet>.ts.net` URL will be prompted at `/unlock` for the family passcode before accessing the app or any API routes.
+
+#### Changing or Disabling the Passcode
+1. Edit `.env` in `~/LittleHours` and set your preferred passcode (or `APP_PASSCODE=off` if you only use private `tailscale serve` on your own tailnet):
+   ```env
+   APP_PASSCODE=your-new-passcode
+   ```
+2. Apply the change:
+   ```bash
+   docker compose up -d
+   ```
+
+> **Security Tip:** Before sharing your Tailscale Funnel URL widely, change `APP_PASSCODE` from the default `0208` to a custom family passcode and optionally set a random `APP_AUTH_SECRET` in `.env`.
 
 ---
 

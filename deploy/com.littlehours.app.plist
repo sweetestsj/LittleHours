@@ -38,6 +38,8 @@
     <string>4370</string>
     <key>DATABASE_PATH</key>
     <string>/Users/YOUR_USERNAME/LittleHours/data/littlehours.db</string>
+    <key>APP_PASSCODE</key>
+    <string>0208</string>
 
     <!-- Optional: Default location fallback when browser GPS is unavailable -->
     <key>DEFAULT_LAT</key>
