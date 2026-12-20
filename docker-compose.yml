@@ -4,6 +4,7 @@ services:
       context: .
       args:
         NEXT_PUBLIC_BASE_PATH: "${NEXT_PUBLIC_BASE_PATH:-/littlehours}"
+        GIT_SHA: "${GIT_SHA:-dev}"
     container_name: littlehours
     restart: unless-stopped
     # Bind strictly to localhost so Tailscale Serve/Funnel proxies privately
@@ -21,6 +22,7 @@ services:
       DATABASE_PATH: /app/data/littlehours.db
       APP_PASSCODE: "${APP_PASSCODE:-0208}"
       APP_AUTH_SECRET: "${APP_AUTH_SECRET:-}"
+      GIT_SHA: "${GIT_SHA:-dev}"
     volumes:
       - ./data:/app/data
     healthcheck:
