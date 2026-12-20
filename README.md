@@ -47,7 +47,7 @@ cp .env.example .env
 npm run dev
 ```
 
-Open [http://localhost:4370](http://localhost:4370) in your browser. The SQLite database (`./data/littlehours.db`) is automatically initialized and seeded on first request.
+Open [http://localhost:4370/littlehours](http://localhost:4370/littlehours) in your browser. The SQLite database (`./data/littlehours.db`) is automatically initialized and seeded on first request.
 
 ### Useful Scripts
 
@@ -67,6 +67,7 @@ All variables are optional. See [`.env.example`](.env.example) for defaults.
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
+| `NEXT_PUBLIC_BASE_PATH` | `/littlehours` | URL base path (baked at build time) so LittleHours can share port 443 alongside other apps. |
 | `DATABASE_PATH` | `./data/littlehours.db` | Path to the SQLite database file (set to `/app/data/littlehours.db` in Docker). |
 | `GOOGLE_PLACES_API_KEY` | *(empty)* | Optional Google Places API (New) key for live nearby parks, museums, and libraries. Falls back to curated mock outings when unset. |
 | `LLM_PROVIDER` | `fallback` | Ranking & refinement provider: `fallback` (deterministic local), `gemini`, `anthropic`, or `openai`. |
@@ -94,7 +95,7 @@ LittleHours/
 │   ├── app/
 │   │   ├── api/
 │   │   │   ├── feedback/           # Log & rate completed activities
-│   │   │   ├── health/             # GET /api/health SQLite healthcheck
+│   │   │   ├── health/             # GET /littlehours/api/health SQLite healthcheck
 │   │   │   ├── history/            # Activity history log
 │   │   │   ├── profile/            # Child profile & learned preferences
 │   │   │   └── recommendations/    # Contextual recommendation & refinement endpoints

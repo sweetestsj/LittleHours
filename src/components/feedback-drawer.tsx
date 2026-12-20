@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Loader2, X } from "lucide-react";
+import { withBasePath } from "@/lib/base-path";
 import { getDictionary } from "@/lib/i18n";
 import type { Locale, RecommendationItem } from "@/lib/types";
 
@@ -105,7 +106,7 @@ export function FeedbackDrawer({
         payload.childId = childId;
       }
 
-      const response = await fetch("/api/feedback", {
+      const response = await fetch(withBasePath("/api/feedback"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),

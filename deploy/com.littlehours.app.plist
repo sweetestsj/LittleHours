@@ -36,6 +36,9 @@
     <string>127.0.0.1</string>
     <key>PORT</key>
     <string>4370</string>
+    <!-- Baked at build time; defaults to /littlehours -->
+    <key>NEXT_PUBLIC_BASE_PATH</key>
+    <string>/littlehours</string>
     <key>DATABASE_PATH</key>
     <string>/Users/YOUR_USERNAME/LittleHours/data/littlehours.db</string>
     <key>APP_PASSCODE</key>

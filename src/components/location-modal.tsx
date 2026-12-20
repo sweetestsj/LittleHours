@@ -8,6 +8,7 @@ import {
   Search,
   X,
 } from "lucide-react";
+import { withBasePath } from "@/lib/base-path";
 import { getDictionary } from "@/lib/i18n";
 import type { Locale } from "@/lib/types";
 
@@ -92,7 +93,9 @@ export function LocationModal({
         q: trimmed,
         locale,
       });
-      const response = await fetch(`/api/location/search?${params.toString()}`);
+      const response = await fetch(
+        withBasePath(`/api/location/search?${params.toString()}`)
+      );
       const data = (await response
         .json()
         .catch(() => ({}))) as LocationSearchResponse;

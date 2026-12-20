@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Fraunces, Plus_Jakarta_Sans } from "next/font/google";
 import { PwaRegister } from "@/components/pwa-register";
+import { withBasePath } from "@/lib/base-path";
 import "./globals.css";
 
 const plusJakartaSans = Plus_Jakarta_Sans({
@@ -33,8 +34,8 @@ export const metadata: Metadata = {
     title: "LittleHours",
   },
   icons: {
-    icon: "/icons/favicon-32.png",
-    apple: "/icons/apple-touch-icon.png",
+    icon: withBasePath("/icons/favicon-32.png"),
+    apple: withBasePath("/icons/apple-touch-icon.png"),
   },
   formatDetection: {
     telephone: false,

@@ -1,9 +1,12 @@
 services:
   littlehours:
-    build: .
+    build:
+      context: .
+      args:
+        NEXT_PUBLIC_BASE_PATH: "${NEXT_PUBLIC_BASE_PATH:-/littlehours}"
     container_name: littlehours
     restart: unless-stopped
-    # Bind strictly to localhost so Tailscale Serve proxies privately
+    # Bind strictly to localhost so Tailscale Serve/Funnel proxies privately
     # without exposing the app directly on your home LAN.
     ports:
       - "127.0.0.1:4370:4370"
@@ -14,6 +17,7 @@ services:
       NODE_ENV: production
       HOSTNAME: "0.0.0.0"
       PORT: "4370"
+      NEXT_PUBLIC_BASE_PATH: "${NEXT_PUBLIC_BASE_PATH:-/littlehours}"
       DATABASE_PATH: /app/data/littlehours.db
       APP_PASSCODE: "${APP_PASSCODE:-0208}"
       APP_AUTH_SECRET: "${APP_AUTH_SECRET:-}"
@@ -25,7 +29,7 @@ services:
           "CMD",
           "node",
           "-e",
-          "fetch('http://127.0.0.1:4370/api/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));",
+          "fetch('http://127.0.0.1:4370/littlehours/api/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));",
         ]
       interval: 30s
       timeout: 5s

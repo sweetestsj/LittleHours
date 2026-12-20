@@ -27,12 +27,12 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ error: "Passcode required" }, { status: 401 });
   }
 
-  const target =
-    pathname !== "/"
-      ? `/unlock?next=${encodeURIComponent(pathname + search)}`
-      : "/unlock";
+  const unlockUrl = request.nextUrl.clone();
+  unlockUrl.pathname = "/unlock";
+  unlockUrl.search =
+    pathname !== "/" ? `?next=${encodeURIComponent(pathname + search)}` : "";
 
-  return NextResponse.redirect(new URL(target, request.url), 307);
+  return NextResponse.redirect(unlockUrl, 307);
 }
 
 export const config = {

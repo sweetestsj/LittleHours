@@ -13,6 +13,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { calculateAgeInMonths } from "@/lib/age";
+import { withBasePath } from "@/lib/base-path";
 import { formatLocalizedAge, getDictionary } from "@/lib/i18n";
 import type { ChildProfileView, Locale } from "@/lib/types";
 
@@ -106,7 +107,7 @@ export function ProfileView({
 
     async function fetchProfile() {
       try {
-        const res = await fetch("/api/profile", {
+        const res = await fetch(withBasePath("/api/profile"), {
           method: "GET",
           cache: "no-store",
           signal: controller.signal,
@@ -209,7 +210,7 @@ export function ProfileView({
 
     setSaving(true);
     try {
-      const res = await fetch("/api/profile", {
+      const res = await fetch(withBasePath("/api/profile"), {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
