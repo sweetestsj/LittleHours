@@ -1,8 +1,11 @@
-const CACHE_NAME = "littlehours-shell-v2";
+const CACHE_NAME = "littlehours-shell-v3";
+const BASE_PATH = new URL(self.registration.scope).pathname.replace(/\/+$/, "");
+const withBase = (p) => `${BASE_PATH}${p.startsWith("/") ? p : `/${p}`}`;
+
 const PRECACHE_URLS = [
-  "/offline",
-  "/icons/icon-192.png",
-  "/icons/icon-512.png",
+  withBase("/offline"),
+  withBase("/icons/icon-192.png"),
+  withBase("/icons/icon-512.png"),
 ];
 
 self.addEventListener("install", (event) => {
@@ -39,14 +42,18 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
 
   // Only handle same-origin requests and never intercept API routes
-  if (url.origin !== self.location.origin || url.pathname.startsWith("/api/")) {
+  if (
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith(withBase("/api/")) ||
+    url.pathname.startsWith("/api/")
+  ) {
     return;
   }
 
   // Never intercept Next.js dev chunks on localhost/127.0.0.1
   const isLocalhost =
     url.hostname === "localhost" || url.hostname === "127.0.0.1";
-  if (isLocalhost && url.pathname.startsWith("/_next/")) {
+  if (isLocalhost && url.pathname.startsWith(withBase("/_next/"))) {
     return;
   }
 
@@ -54,7 +61,7 @@ self.addEventListener("fetch", (event) => {
   if (request.mode === "navigate") {
     event.respondWith(
       fetch(request).catch(async () => {
-        const cachedOffline = await caches.match("/offline");
+        const cachedOffline = await caches.match(withBase("/offline"));
         if (cachedOffline) {
           return cachedOffline;
         }
@@ -69,8 +76,8 @@ self.addEventListener("fetch", (event) => {
 
   // Static assets: stale-while-revalidate
   if (
-    url.pathname.startsWith("/icons/") ||
-    (!isLocalhost && url.pathname.startsWith("/_next/static/"))
+    url.pathname.startsWith(withBase("/icons/")) ||
+    (!isLocalhost && url.pathname.startsWith(withBase("/_next/static/")))
   ) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {

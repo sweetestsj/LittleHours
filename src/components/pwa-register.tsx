@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { withBasePath } from "@/lib/base-path";
 
 export function PwaRegister() {
   useEffect(() => {
@@ -25,8 +26,8 @@ export function PwaRegister() {
           return;
         }
 
-        await navigator.serviceWorker.register("/sw.js", {
-          scope: "/",
+        await navigator.serviceWorker.register(withBasePath("/sw.js"), {
+          scope: withBasePath("/"),
         });
       } catch {
         // Safely ignore registration errors in unsupported or restricted environments

@@ -12,6 +12,7 @@ import {
   UserRound,
 } from "lucide-react";
 import { TIME_BUCKETS, type TimeBucket } from "@/db/schema";
+import { withBasePath } from "@/lib/base-path";
 import {
   BUCKET_STORAGE_KEY,
   formatLocalizedAge,
@@ -247,8 +248,8 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
       try {
         const endpoint =
           useRefine && targetPrompt && targetPrompt.trim().length > 0
-            ? "/api/recommendations/refine"
-            : "/api/recommendations";
+            ? withBasePath("/api/recommendations/refine")
+            : withBasePath("/api/recommendations");
 
         const payload: Record<string, unknown> = {
           locale: targetLocale,
@@ -586,7 +587,7 @@ export function LittleHoursApp({ initialChild }: LittleHoursAppProps) {
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-2xl border border-warm-border bg-card shadow-[0_1px_3px_rgba(42,33,27,0.06)]">
               <Image
-                src="/icons/icon-192.png"
+                src={withBasePath("/icons/icon-192.png")}
                 alt="LittleHours icon"
                 width={40}
                 height={40}

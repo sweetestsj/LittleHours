@@ -35,7 +35,7 @@ export default function OfflinePage() {
 
   const handleReconnect = () => {
     if (typeof window === "undefined") return;
-    if (window.location.pathname === "/offline") {
+    if (window.location.pathname.endsWith("/offline")) {
       router.push("/");
     } else {
       window.location.reload();

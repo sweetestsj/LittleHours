@@ -12,6 +12,7 @@ import {
   ThumbsDown,
 } from "lucide-react";
 import type { HistorySourceType, TimeBucket } from "@/db/schema";
+import { withBasePath } from "@/lib/base-path";
 import { getDictionary, type Dictionary } from "@/lib/i18n";
 import type { Locale } from "@/lib/types";
 
@@ -228,7 +229,7 @@ export function HistoryView({
 
     async function fetchHistory() {
       try {
-        const res = await fetch("/api/history", {
+        const res = await fetch(withBasePath("/api/history"), {
           method: "GET",
           cache: "no-store",
           signal: controller.signal,

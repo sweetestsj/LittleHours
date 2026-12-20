@@ -74,7 +74,7 @@ docker compose up -d --build
 docker compose ps
 
 # Hit the health endpoint directly
-curl -s http://127.0.0.1:4370/api/health
+curl -s http://127.0.0.1:4370/littlehours/api/health
 ```
 
 Expected response:
@@ -142,7 +142,7 @@ mkdir -p data
 4. Verify it is running:
 
    ```bash
-   curl -s http://127.0.0.1:4370/api/health
+   curl -s http://127.0.0.1:4370/littlehours/api/health
    ```
 
 ### Managing the `launchd` Service
@@ -173,10 +173,10 @@ Accessing the Mac mini over plain `http://192.168.x.x:4370` will block geolocati
 
 1. Install [Tailscale](https://tailscale.com/download) on your Mac mini and your phone(s), signed into the same tailnet.
 2. In the [Tailscale Admin Console](https://login.tailscale.com/admin/dns), ensure both **MagicDNS** and **HTTPS Certificates** are enabled.
-3. On your Mac mini, proxy `https://` traffic on your tailnet to the local LittleHours server:
+3. On your Mac mini, proxy `https://` traffic at `/littlehours` on your tailnet to the local LittleHours server:
 
    ```bash
-   tailscale serve --bg http://127.0.0.1:4370
+   tailscale serve --bg --set-path=/littlehours http://127.0.0.1:4370/littlehours
    ```
 
 4. Verify the active serve configuration and copy your HTTPS URL:
@@ -188,17 +188,17 @@ Accessing the Mac mini over plain `http://192.168.x.x:4370` will block geolocati
    You will see a private URL like:
    ```text
    https://<mac-mini-name>.<your-tailnet>.ts.net (tailnet only)
-   |-- / proxy http://127.0.0.1:4370
+   |-- /littlehours proxy http://127.0.0.1:4370/littlehours
    ```
 
 ### Install as a Home-Screen PWA on Your Phone
 
 - **iPhone (iOS Safari):**
-  1. Open `https://<mac-mini-name>.<your-tailnet>.ts.net` in Safari.
+  1. Open `https://<mac-mini-name>.<your-tailnet>.ts.net/littlehours` in Safari.
   2. Tap the **Share** button (square with up arrow).
   3. Scroll down and tap **Add to Home Screen** → **Add**.
 - **Android (Chrome):**
-  1. Open `https://<mac-mini-name>.<your-tailnet>.ts.net` in Chrome.
+  1. Open `https://<mac-mini-name>.<your-tailnet>.ts.net/littlehours` in Chrome.
   2. Tap the **⋮** menu → **Install app** (or **Add to Home Screen**).
 
 ### Why No App Login Is Needed for v1
@@ -220,14 +220,16 @@ Keep LittleHours bound to `127.0.0.1:4370` and publish it through a [Cloudflare 
 No ports need to be opened on your home router, and no authentication code needs to be added to LittleHours.
 
 ### Option 2: Tailscale Funnel + Built-in Passcode Gate (1-Command Public Sharing)
-LittleHours now includes a built-in configurable passcode gate (`APP_PASSCODE=0208` by default) with brute-force rate limiting and 30-day signed `HttpOnly` session cookies — so you can safely share it over the public internet via **Tailscale Funnel** without adding an external reverse proxy:
+LittleHours includes a built-in configurable passcode gate (`APP_PASSCODE=0208` by default) with brute-force rate limiting and 30-day signed `HttpOnly` session cookies — so you can safely share it over the public internet on Tailscale Funnel's default port 443 at `/littlehours` without adding an external reverse proxy:
 
 ```bash
-tailscale funnel --bg http://127.0.0.1:4370
+tailscale funnel --bg --set-path=/littlehours http://127.0.0.1:4370/littlehours
 tailscale funnel status
 ```
 
-Anyone visiting your public `https://<mac-mini-name>.<your-tailnet>.ts.net` URL will be prompted at `/unlock` for the family passcode before accessing the app or any API routes.
+> **Why `/littlehours` is on both `--set-path` and the target URL:** Tailscale strips the `--set-path` prefix before forwarding unless the target URL includes the same path. Including `/littlehours` on `http://127.0.0.1:4370/littlehours` preserves the `/littlehours` prefix that Next.js `basePath` expects — and because LittleHours is mounted at `/littlehours`, any other app you already host at `/` on port 443 stays completely untouched.
+
+Anyone visiting your public `https://<mac-mini-name>.<your-tailnet>.ts.net/littlehours` URL will be prompted at `/littlehours/unlock` for the family passcode before accessing the app or any API routes.
 
 #### Changing or Disabling the Passcode
 1. Edit `.env` in `~/LittleHours` and set your preferred passcode (or `APP_PASSCODE=off` if you only use private `tailscale serve` on your own tailnet):

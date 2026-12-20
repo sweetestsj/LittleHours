@@ -4,6 +4,7 @@ import { Suspense, useState, type FormEvent } from "react";
 import Image from "next/image";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Eye, EyeOff, Loader2, Lock } from "lucide-react";
+import { withBasePath } from "@/lib/base-path";
 
 function getSafeNextPath(raw: string | null): string {
   if (!raw) return "/";
@@ -41,7 +42,7 @@ function UnlockForm() {
     setErrorMessage(null);
 
     try {
-      const response = await fetch("/api/auth/unlock", {
+      const response = await fetch(withBasePath("/api/auth/unlock"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -87,7 +88,7 @@ function UnlockForm() {
           <header className="flex flex-col items-center text-center">
             <div className="relative mb-4 h-16 w-16 overflow-hidden rounded-2xl border border-warm-border bg-sand shadow-xs">
               <Image
-                src="/icons/icon-192.png"
+                src={withBasePath("/icons/icon-192.png")}
                 alt="LittleHours"
                 width={64}
                 height={64}

@@ -1,6 +1,11 @@
 import type { NextConfig } from "next";
 
+const basePath = (
+  process.env.NEXT_PUBLIC_BASE_PATH ?? "/littlehours"
+).replace(/\/+$/, "");
+
 const nextConfig: NextConfig = {
+  basePath: basePath || undefined,
   output: "standalone",
   serverExternalPackages: ["better-sqlite3"],
   turbopack: {
@@ -26,7 +31,7 @@ const nextConfig: NextConfig = {
           },
           {
             key: "Service-Worker-Allowed",
-            value: "/",
+            value: basePath ? `${basePath}/` : "/",
           },
         ],
       },
