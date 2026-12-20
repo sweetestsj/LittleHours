@@ -40,11 +40,13 @@ FROM node:22-bookworm-slim AS runner
 
 WORKDIR /app
 
+ARG GIT_SHA=dev
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV HOSTNAME=0.0.0.0
 ENV PORT=4370
 ENV DATABASE_PATH=/app/data/littlehours.db
+ENV GIT_SHA=${GIT_SHA}
 
 # Create non-root user and persistent SQLite data directory
 RUN groupadd --system --gid 1001 nodejs \

@@ -286,3 +286,23 @@ You can schedule this nightly with `cron` or a `launchd` timer and sync `./data/
    # Or launchd:
    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.littlehours.app.plist
    ```
+
+---
+
+## 7. Auto-Deploy on Mac mini (`launchd` + Colima + Docker Compose)
+
+To automatically pull and rebuild LittleHours within ~60 seconds whenever new commits land on `main`:
+
+```bash
+cd ~/projects/LittleHours && git pull && bash scripts/install-mac-autodeploy.sh
+```
+
+What this installs:
+- LaunchAgent: `~/Library/LaunchAgents/com.littlehours.autodeploy.plist` (`RunAtLoad = true`, `StartInterval = 60`, survives reboots).
+- Deploy script: `scripts/mac-auto-deploy.sh` (exits cleanly if Docker/Colima isn't ready yet; on new `origin/main` commits, fast-forwards and runs `docker compose up -d --build --force-recreate` with `GIT_SHA` baked into `/littlehours/api/health`).
+- Logs: `~/Library/Logs/littlehours-autodeploy.log` (`tail -f ~/Library/Logs/littlehours-autodeploy.log`).
+
+To uninstall:
+```bash
+bash ~/projects/LittleHours/scripts/install-mac-autodeploy.sh --uninstall
+```

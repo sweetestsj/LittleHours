@@ -17,6 +17,7 @@ export async function GET(): Promise<NextResponse> {
         status: "ok",
         db: "connected",
         version: "0.1.0",
+        commit: process.env.GIT_SHA || "dev",
         timestamp: new Date().toISOString(),
       },
       { status: 200 }
